@@ -1,0 +1,10 @@
+name = "vsock-sm"
+version = "0.1.0"
+defaultTargets = ["VsockSm", "vsock-oracle"]
+
+[[lean_lib]]
+name = "VsockSm"
+
+[[lean_exe]]
+name = "vsock-oracle"
+root = "Main"
