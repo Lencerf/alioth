@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::iter;
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use std::{io, iter};
 
 use io_uring::cqueue::Entry as Cqe;
 use io_uring::squeue::Entry as Sqe;
-use io_uring::{SubmissionQueue, opcode, types};
+use io_uring::{IoUring as Ring, SubmissionQueue, opcode, types};
 
 use crate::sync::notifier::Notifier;
 use crate::virtio::dev::{
@@ -97,6 +97,23 @@ impl BackendEvent for Cqe {
 const RING_SIZE: u16 = 256;
 const QUEUE_RESERVE_SIZE: u16 = 1;
 
+fn create_ring() -> io::Result<Ring> {
+    Ring::builder()
+        .setup_single_issuer()
+        .setup_defer_taskrun()
+        .setup_taskrun_flag()
+        .setup_no_sqarray()
+        .build(RING_SIZE as u32)
+        .or_else(|_| {
+            Ring::builder()
+                .setup_single_issuer()
+                .setup_defer_taskrun()
+                .setup_taskrun_flag()
+                .build(RING_SIZE as u32)
+        })
+        .or_else(|_| Ring::new(RING_SIZE as u32))
+}
+
 impl<D> Backend<D> for IoUring
 where
     D: VirtioIoUring,
@@ -126,7 +143,7 @@ where
         // that submit_buffers() may take even if no shared entry is left.
         let num_queues = queues.iter().flatten().count() as u16;
         let mut active_ring = ActiveIoUring {
-            ring: io_uring::IoUring::new(RING_SIZE as u32)?,
+            ring: create_ring()?,
             shared_count: RING_SIZE - 1 - num_queues * QUEUE_RESERVE_SIZE,
             irq_sender: &*param.irq_sender,
             notifiers: param.notifiers.as_deref().unwrap_or(&[]),
@@ -157,7 +174,7 @@ pub struct ActiveIoUring<'a, Q, S>
 where
     Q: VirtQueue,
 {
-    ring: io_uring::IoUring,
+    ring: Ring,
     pub queues: &'a mut [Option<Queue<Q>>],
     pub irq_sender: &'a S,
     pub notifiers: &'a [Notifier],
