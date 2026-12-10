@@ -136,7 +136,12 @@ where
         }
     }
 
+    #[inline]
     pub fn search(&self, addr: u64) -> Option<(u64, &B)> {
+        if let [slot] = self.slots.as_slice() {
+            return (addr >= slot.addr && addr <= slot.max_addr())
+                .then_some((slot.addr, &slot.backend));
+        }
         match self.slots.binary_search_by_key(&addr, |s| s.addr) {
             Ok(index) => Some((self.slots[index].addr, &self.slots[index].backend)),
             Err(0) => None,
