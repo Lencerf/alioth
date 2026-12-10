@@ -108,7 +108,7 @@ impl Register {
     }
 }
 
-const TOKEN_WARKER: u64 = 1 << 63;
+pub(crate) const TOKEN_WARKER: u64 = 1 << 63;
 
 /// How long a transport waits for the worker to reset a device when it
 /// cannot leave the waiting to the driver.
@@ -549,7 +549,25 @@ where
         self.report(WorkerReport::ResetDone { seq });
     }
 
-    fn handle_wake_events<B>(&mut self, backend: &mut B) -> Result<()>
+    pub(crate) fn sync_ram<B>(&mut self, backend: &mut B) -> Result<()>
+    where
+        B: ActiveBackend<D>,
+    {
+        // Between events, the worker accesses guest memory only through the
+        // queues, so it moves them to the latest layout here. A layout
+        // published while they move is caught at the next event.
+        let generation = self.param.memory.generation();
+        if self.ram_generation != Some(generation) {
+            if queue::sync_queues(backend.queues())? {
+                let name = self.dev.name();
+                log::debug!("{name}: moved to guest memory generation {generation}");
+            }
+            self.ram_generation = Some(generation);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle_wake_events<B>(&mut self, backend: &mut B) -> Result<()>
     where
         B: ActiveBackend<D>,
     {
@@ -605,17 +623,7 @@ where
     where
         B: ActiveBackend<D>,
     {
-        // Between events, the worker accesses guest memory only through the
-        // queues, so it moves them to the latest layout here. A layout
-        // published while they move is caught at the next event.
-        let generation = self.param.memory.generation();
-        if self.ram_generation != Some(generation) {
-            if queue::sync_queues(backend.queues())? {
-                let name = self.dev.name();
-                log::debug!("{name}: moved to guest memory generation {generation}");
-            }
-            self.ram_generation = Some(generation);
-        }
+        self.sync_ram(backend)?;
         if event.token() == TOKEN_WARKER {
             self.handle_wake_events(backend)
         } else {

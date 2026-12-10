@@ -24,8 +24,8 @@ use io_uring::{IoUring as Ring, SubmissionQueue, opcode, types};
 
 use crate::sync::notifier::Notifier;
 use crate::virtio::dev::{
-    ActiveBackend, Backend, BackendEvent, Context, StartParam, Virtio, Worker, WorkerParam,
-    WorkerState,
+    ActiveBackend, Backend, BackendEvent, Context, StartParam, TOKEN_WARKER, Virtio, Worker,
+    WorkerParam, WorkerState,
 };
 use crate::virtio::queue::{DescChain, Queue, Status, VirtQueue};
 use crate::virtio::{IrqSender, Result};
@@ -211,15 +211,89 @@ where
     where
         D: VirtioIoUring,
     {
+        let n_queues = self.queues.len();
+        let mut pending_irq_delta = vec![0u16; n_queues];
+        let mut needs_submit = vec![false; n_queues];
+
         loop {
             self.ring.submit_and_wait(1)?;
-            loop {
-                let Some(entry) = self.ring.completion().next() else {
-                    break;
-                };
-                context.handle_event(&entry, self)?;
+
+            let mut wake_pending = false;
+            let mut synced_ram = false;
+
+            {
+                let mut cq = self.ring.completion();
+                for entry in &mut cq {
+                    let token = entry.user_data();
+                    if token == TOKEN_WARKER {
+                        wake_pending = true;
+                    } else if token & TOKEN_DESCRIPTOR == TOKEN_DESCRIPTOR {
+                        let buffer_key = token as u32;
+                        let q_index = buffer_key as u16;
+                        let chain_id = (buffer_key >> 16) as u16;
+                        if let Some(submit_count) = self.submit_counts.get_mut(q_index as usize) {
+                            if *submit_count > QUEUE_RESERVE_SIZE {
+                                self.shared_count += 1;
+                            }
+                            *submit_count = submit_count.saturating_sub(1);
+                        }
+                        if let Some(Some(queue)) = self.queues.get_mut(q_index as usize) {
+                            let delta = queue.finish_deferred(chain_id, |chain| {
+                                context.dev.complete_desc(q_index, chain, &entry)
+                            })?;
+                            let qi = q_index as usize;
+                            if delta > 0 {
+                                pending_irq_delta[qi] = pending_irq_delta[qi].saturating_add(delta);
+                            }
+                            needs_submit[qi] = true;
+                        } else {
+                            log::error!("{}: invalid queue index {q_index}", context.dev.name());
+                        }
+                    } else if token & TOKEN_QUEUE == TOKEN_QUEUE {
+                        let index = token as u16;
+                        if let Some(slot) = needs_submit.get_mut(index as usize) {
+                            *slot = true;
+                        }
+                    } else {
+                        unreachable!()
+                    }
+                }
+            }
+
+            if wake_pending {
+                for (q_index, delta) in pending_irq_delta.iter_mut().enumerate() {
+                    if *delta > 0 {
+                        if let Some(Some(queue)) = self.queues.get(q_index) {
+                            queue.flush_deferred_irq(q_index as u16, *delta, self.irq_sender);
+                        }
+                        *delta = 0;
+                    }
+                }
+                context.sync_ram(self)?;
+                synced_ram = true;
+                context.handle_wake_events(self)?;
                 if context.state != WorkerState::Running {
                     return Ok(());
+                }
+            }
+
+            for (q_index, submit) in needs_submit.iter_mut().enumerate() {
+                if *submit {
+                    *submit = false;
+                    if !synced_ram {
+                        context.sync_ram(self)?;
+                        synced_ram = true;
+                    }
+                    self.submit_buffers(&mut context.dev, q_index as u16)?;
+                }
+            }
+
+            for (q_index, delta) in pending_irq_delta.iter_mut().enumerate() {
+                if *delta > 0 {
+                    if let Some(Some(queue)) = self.queues.get(q_index) {
+                        queue.flush_deferred_irq(q_index as u16, *delta, self.irq_sender);
+                    }
+                    *delta = 0;
                 }
             }
         }
@@ -306,6 +380,7 @@ where
             return Ok(());
         };
         let submit_count = self.submit_counts.get_mut(q_index as usize).unwrap();
+        let mut sq = self.ring.submission();
 
         q.handle_desc(q_index, self.irq_sender, |chain| {
             if *submit_count >= QUEUE_RESERVE_SIZE && self.shared_count == 0 {
@@ -316,7 +391,7 @@ where
                 BufferAction::Sqe(sqe) => {
                     let buffer_key = ((chain.id() as u64) << 16) | q_index as u64;
                     let sqe = sqe.user_data(buffer_key | TOKEN_DESCRIPTOR);
-                    if unsafe { self.ring.submission().push(&sqe) }.is_err() {
+                    if unsafe { sq.push(&sqe) }.is_err() {
                         log::error!("{}: queue-{q_index}: unexpected full queue", dev.name());
                         return Ok(Status::Break);
                     }
