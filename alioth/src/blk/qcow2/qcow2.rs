@@ -446,6 +446,39 @@ impl Qcow2Inner {
         }
         let first_cluster = guest_offset >> self.cluster_bits;
         let last_cluster = (end - 1) >> self.cluster_bits;
+        let first_l1 = (first_cluster / self.l2_entries) as usize;
+        let last_l1 = (last_cluster / self.l2_entries) as usize;
+
+        // Common case: entire request falls within a single L2 table (512 MiB for 64 KiB clusters).
+        if first_l1 == last_l1 {
+            let l2_offset = Qcow2L1(self.l1_table.get(first_l1).copied().unwrap_or(0)).l2_offset();
+            if l2_offset == 0 {
+                return Ok(None);
+            }
+            let start_idx = (first_cluster % self.l2_entries) as usize;
+            let count = (last_cluster - first_cluster) as usize + 1;
+            let cluster_mask = self.cluster_mask;
+            let cluster_size = self.cluster_size;
+            let table = self.load_l2_table(refcounts, l2_offset)?;
+            let entries = <[Bu64]>::ref_from_bytes(table).unwrap();
+            let first_entry = Qcow2L2(entries[start_idx].to_ne());
+            let Some(base_cluster_offset) =
+                decode_direct_cluster_offset(first_entry, cluster_mask, write)?
+            else {
+                return Ok(None);
+            };
+            let mut expected = base_cluster_offset;
+            for entry in &entries[start_idx + 1..start_idx + count] {
+                expected += cluster_size;
+                let e = Qcow2L2(entry.to_ne());
+                match decode_direct_cluster_offset(e, cluster_mask, write)? {
+                    Some(off) if off == expected => {}
+                    _ => return Ok(None),
+                }
+            }
+            return Ok(Some(base_cluster_offset + (guest_offset & cluster_mask)));
+        }
+
         let Some(base_cluster_offset) =
             self.direct_cluster_offset(refcounts.as_deref_mut(), first_cluster, write)?
         else {
@@ -480,27 +513,7 @@ impl Qcow2Inner {
             return Ok(None);
         }
         let l2_entry = Qcow2L2(self.read_l2_entry(refcounts, l2_offset, l2_idx)?);
-        if l2_entry.compressed() {
-            return Ok(None);
-        }
-        let std_desc = Qcow2StdDesc(l2_entry.desc());
-        if std_desc.zero() {
-            return Ok(None);
-        }
-        let cluster_offset = std_desc.cluster_offset();
-        if cluster_offset == 0 {
-            return Ok(None);
-        }
-        if (cluster_offset & self.cluster_mask) != 0 {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "unaligned host cluster offset in L2 table",
-            ));
-        }
-        if write && !l2_entry.rc1() {
-            return Ok(None);
-        }
-        Ok(Some(cluster_offset))
+        decode_direct_cluster_offset(l2_entry, self.cluster_mask, write)
     }
 
     fn read_vectored_at(
@@ -1165,6 +1178,35 @@ fn open_backing(
         }
         .fail(),
     }
+}
+
+#[inline]
+fn decode_direct_cluster_offset(
+    l2_entry: Qcow2L2,
+    cluster_mask: u64,
+    write: bool,
+) -> io::Result<Option<u64>> {
+    if l2_entry.compressed() {
+        return Ok(None);
+    }
+    let std_desc = Qcow2StdDesc(l2_entry.desc());
+    if std_desc.zero() {
+        return Ok(None);
+    }
+    let cluster_offset = std_desc.cluster_offset();
+    if cluster_offset == 0 {
+        return Ok(None);
+    }
+    if (cluster_offset & cluster_mask) != 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "unaligned host cluster offset in L2 table",
+        ));
+    }
+    if write && !l2_entry.rc1() {
+        return Ok(None);
+    }
+    Ok(Some(cluster_offset))
 }
 
 #[cfg(test)]
