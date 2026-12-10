@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -197,6 +197,16 @@ where
     Q: VirtQueue,
     S: IrqSender,
 {
+    /// Registers a single file descriptor in the ring's fixed-file table so
+    /// subsequent SQEs can use `types::Fixed(0)` without per-op fd lookup.
+    pub fn register_file(&self, fd: BorrowedFd<'_>) -> Option<u32> {
+        self.ring
+            .submitter()
+            .register_files(&[fd.as_raw_fd()])
+            .ok()
+            .map(|()| 0)
+    }
+
     fn run<D>(&mut self, context: &mut Context<D, S>) -> Result<()>
     where
         D: VirtioIoUring,
