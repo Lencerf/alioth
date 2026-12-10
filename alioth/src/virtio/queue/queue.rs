@@ -18,6 +18,7 @@ pub mod split;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io::{ErrorKind, IoSlice, IoSliceMut, Read, Write};
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, fence};
 
@@ -186,6 +187,7 @@ where
     used: Q::Index,
     addrs: RingAddrs,
     event_idx: bool,
+    buf_pool: Vec<(Vec<IoSlice<'static>>, Vec<IoSliceMut<'static>>)>,
     deferred: HashMap<u16, DeferredChain>,
     ram_bus: Arc<RamBus>,
 }
@@ -202,15 +204,58 @@ where
         };
         let ram = ram_bus.load();
         let q = Q::new(&addrs, &ram, event_idx)?;
+        let pool_cap = (addrs.size as usize).min(QUEUE_SIZE_MAX as usize);
         Ok(Some(Queue {
             q,
             avail: Q::INIT_INDEX,
             used: Q::INIT_INDEX,
             addrs,
             event_idx,
+            buf_pool: Vec::with_capacity(pool_cap),
             deferred: HashMap::new(),
             ram_bus,
         }))
+    }
+
+    #[inline]
+    fn pop_bufs<'m>(&mut self) -> (Vec<IoSlice<'m>>, Vec<IoSliceMut<'m>>) {
+        if let Some((r, w)) = self.buf_pool.pop() {
+            debug_assert!(r.is_empty() && w.is_empty());
+            // SAFETY: Both `Vec`s are empty (`len == 0`), so no references with
+            // `'static` lifetime exist; only the heap allocations are reused.
+            unsafe {
+                (
+                    mem::transmute::<Vec<IoSlice<'static>>, Vec<IoSlice<'m>>>(r),
+                    mem::transmute::<Vec<IoSliceMut<'static>>, Vec<IoSliceMut<'m>>>(w),
+                )
+            }
+        } else {
+            (Vec::with_capacity(4), Vec::with_capacity(4))
+        }
+    }
+
+    #[inline]
+    fn recycle_bufs<'m>(
+        &mut self,
+        mut readable: Vec<IoSlice<'m>>,
+        mut writable: Vec<IoSliceMut<'m>>,
+    ) {
+        let cap = (self.addrs.size as usize)
+            .min(QUEUE_SIZE_MAX as usize)
+            .max(64);
+        if self.buf_pool.len() < cap {
+            readable.clear();
+            writable.clear();
+            // SAFETY: Both `Vec`s have been cleared (`len == 0`), so no
+            // references with lifetime `'m` remain.
+            let pair = unsafe {
+                (
+                    mem::transmute::<Vec<IoSlice<'m>>, Vec<IoSlice<'static>>>(readable),
+                    mem::transmute::<Vec<IoSliceMut<'m>>, Vec<IoSliceMut<'static>>>(writable),
+                )
+            };
+            self.buf_pool.push(pair);
+        }
     }
 
     /// Returns the ring addresses.
@@ -255,6 +300,7 @@ where
     fn push_used(&mut self, chain: DescChain, len: u32) {
         self.q.set_used(self.used, chain.id, len);
         self.used = self.q.index_add(self.used, chain.delta);
+        self.recycle_bufs(chain.readable, chain.writable);
     }
 
     pub fn handle_deferred(
@@ -292,32 +338,48 @@ where
             }
             self.q.enable_notification(false);
             loop {
-                let mut chain = match self.q.get_avail(self.avail, &ram) {
-                    Ok(Some(chain)) => chain,
-                    Ok(None) => break,
-                    Err(e) => {
-                        // The chain may be in memory published after the
-                        // queue moved to its snapshot, e.g. while the worker
-                        // was handling an earlier event. Catch up and retry.
-                        match self.sync_ram() {
-                            Ok(true) => {
-                                ram = self.q.ram().clone();
-                                continue;
-                            }
-                            Ok(false) => ret = Err(e),
-                            Err(sync_err) => ret = Err(sync_err),
+                let (mut readable, mut writable) = self.pop_bufs();
+                let mut chain =
+                    match self
+                        .q
+                        .get_avail_into(self.avail, &ram, &mut readable, &mut writable)
+                    {
+                        Ok(Some((id, delta))) => DescChain {
+                            id,
+                            delta,
+                            readable,
+                            writable,
+                            ram: &ram,
+                        },
+                        Ok(None) => {
+                            self.recycle_bufs(readable, writable);
+                            break;
                         }
-                        // Chains completed so far still need the interrupt.
-                        self.q.enable_notification(true);
-                        break 'out;
-                    }
-                };
+                        Err(e) => {
+                            self.recycle_bufs(readable, writable);
+                            // The chain may be in memory published after the
+                            // queue moved to its snapshot, e.g. while the worker
+                            // was handling an earlier event. Catch up and retry.
+                            match self.sync_ram() {
+                                Ok(true) => {
+                                    ram = self.q.ram().clone();
+                                    continue;
+                                }
+                                Ok(false) => ret = Err(e),
+                                Err(sync_err) => ret = Err(sync_err),
+                            }
+                            // Chains completed so far still need the interrupt.
+                            self.q.enable_notification(true);
+                            break 'out;
+                        }
+                    };
                 // A driver cannot make a chain available again before the
                 // device has used it. Replacing the deferred chain would
                 // release its snapshot while the device may still access the
                 // buffers.
                 if self.deferred.contains_key(&chain.id) {
                     ret = error::InvalidDescriptor { id: chain.id }.fail();
+                    self.recycle_bufs(chain.readable, chain.writable);
                     self.q.enable_notification(true);
                     break 'out;
                 }
@@ -325,10 +387,14 @@ where
                 match op(&mut chain) {
                     Err(e) => {
                         ret = Err(e);
+                        self.recycle_bufs(chain.readable, chain.writable);
                         self.q.enable_notification(true);
                         break 'out;
                     }
-                    Ok(Status::Break) => break 'out,
+                    Ok(Status::Break) => {
+                        self.recycle_bufs(chain.readable, chain.writable);
+                        break 'out;
+                    }
                     Ok(Status::Done { len }) => {
                         self.push_used(chain, len);
                         if !send_irq {
