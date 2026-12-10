@@ -37,6 +37,10 @@ const POLL_MAX_NS: u64 = 128_000;
 /// does not starve host I/O or crypto threads on large sequential workloads.
 const POLL_HIGH_QD_NS: u64 = 25_000;
 const POLL_INIT_NS: u64 = 8_000;
+/// Maximum CQE batch size and coalescing window before injecting a queue IRQ
+/// under high concurrency (low queue depth and idle queues flush immediately).
+const IRQ_COALESCE_BATCH: u16 = 8;
+const IRQ_COALESCE_NS: u64 = 12_000;
 
 #[derive(Debug)]
 pub enum BufferAction {
@@ -246,6 +250,7 @@ where
         let adaptive_poll = context.dev.adaptive_poll();
         let n_queues = self.queues.len();
         let mut pending_irq_delta = vec![0u16; n_queues];
+        let mut irq_deadlines: Vec<Option<Instant>> = vec![None; n_queues];
         let mut needs_submit = vec![false; n_queues];
         let mut broke = vec![false; n_queues];
         let mut poll_ns: u64 = 0;
@@ -302,12 +307,14 @@ where
             }
 
             if wake_pending {
+                // Always flush pending IRQs before handling lifecycle wake events.
                 for (q_index, delta) in pending_irq_delta.iter_mut().enumerate() {
                     if *delta > 0 {
                         if let Some(Some(queue)) = self.queues.get(q_index) {
                             queue.flush_deferred_irq(q_index as u16, *delta, self.irq_sender);
                         }
                         *delta = 0;
+                        irq_deadlines[q_index] = None;
                     }
                 }
                 context.sync_ram(self)?;
@@ -336,16 +343,45 @@ where
                 }
             }
 
+            // Submit newly queued SQEs before deciding whether to coalesce IRQs so
+            // synchronous buffered completions can batch into a single IRQ.
             if adaptive_poll && !self.ring.submission().is_empty() {
                 self.ring.submit()?;
             }
 
-            for (q_index, delta) in pending_irq_delta.iter_mut().enumerate() {
-                if *delta > 0 {
-                    if let Some(Some(queue)) = self.queues.get(q_index) {
-                        queue.flush_deferred_irq(q_index as u16, *delta, self.irq_sender);
+            // Flush coalesced queue IRQs when a batch is full, the queue is at low
+            // depth/idle (0 ns penalty for QD=1), non-polling, or the short window expired.
+            let mut now_cached: Option<Instant> = None;
+            let mut has_pending_irq = false;
+            for q_index in 0..n_queues {
+                let delta = pending_irq_delta[q_index];
+                if delta == 0 {
+                    continue;
+                }
+                let should_flush = if !adaptive_poll || delta >= IRQ_COALESCE_BATCH {
+                    true
+                } else {
+                    let q_in_flight = self.submit_counts[q_index];
+                    let has_more_io = !self.ring.completion().is_empty()
+                        || (!broke[q_index]
+                            && self.queues[q_index].as_ref().is_some_and(Queue::desc_avail));
+                    if delta == 1 && q_in_flight < 4 && !has_more_io {
+                        true
+                    } else {
+                        let now = *now_cached.get_or_insert_with(Instant::now);
+                        let dl = *irq_deadlines[q_index]
+                            .get_or_insert_with(|| now + Duration::from_nanos(IRQ_COALESCE_NS));
+                        now >= dl
                     }
-                    *delta = 0;
+                };
+                if should_flush {
+                    if let Some(Some(queue)) = self.queues.get(q_index) {
+                        queue.flush_deferred_irq(q_index as u16, delta, self.irq_sender);
+                    }
+                    pending_irq_delta[q_index] = 0;
+                    irq_deadlines[q_index] = None;
+                } else {
+                    has_pending_irq = true;
                 }
             }
 
@@ -377,8 +413,13 @@ where
                 }
 
                 let cur_poll_ns = poll_ns.min(poll_cap);
-                if cur_poll_ns > 0 {
-                    let deadline = Instant::now() + Duration::from_nanos(cur_poll_ns);
+                if cur_poll_ns > 0 || has_pending_irq {
+                    let mut deadline = Instant::now() + Duration::from_nanos(cur_poll_ns);
+                    for dl in irq_deadlines.iter().flatten() {
+                        if *dl < deadline {
+                            deadline = *dl;
+                        }
+                    }
                     let mut found = false;
                     let mut spins = 0u32;
                     loop {
@@ -397,6 +438,35 @@ where
                             self.ring.submit()?;
                         }
                         continue;
+                    }
+                    // If we broke out because an IRQ coalescing deadline expired,
+                    // flush those IRQs now and re-check before sleeping.
+                    if has_pending_irq {
+                        for (q_index, delta) in pending_irq_delta.iter_mut().enumerate() {
+                            if *delta > 0 {
+                                if let Some(Some(queue)) = self.queues.get(q_index) {
+                                    queue.flush_deferred_irq(
+                                        q_index as u16,
+                                        *delta,
+                                        self.irq_sender,
+                                    );
+                                }
+                                *delta = 0;
+                                irq_deadlines[q_index] = None;
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // Never sleep while holding an unsent coalesced IRQ.
+                for (q_index, delta) in pending_irq_delta.iter_mut().enumerate() {
+                    if *delta > 0 {
+                        if let Some(Some(queue)) = self.queues.get(q_index) {
+                            queue.flush_deferred_irq(q_index as u16, *delta, self.irq_sender);
+                        }
+                        *delta = 0;
+                        irq_deadlines[q_index] = None;
                     }
                 }
 
