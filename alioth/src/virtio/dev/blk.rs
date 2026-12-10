@@ -213,11 +213,71 @@ impl BlkBackend {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Qcow2InFlight {
-    Read { host_offset: u64 },
-    Write { host_offset: u64 },
+    Read { host_offset: u64, total_len: u32 },
+    Write { host_offset: u64, total_len: u32 },
     Flush,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct InFlightTable {
+    fast: Box<[Option<Qcow2InFlight>]>,
+    overflow: HashMap<u16, Qcow2InFlight>,
+    count: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl InFlightTable {
+    fn new() -> Self {
+        Self {
+            fast: (0..QUEUE_SIZE_MAX as usize).map(|_| None).collect(),
+            overflow: HashMap::new(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u16, op: Qcow2InFlight) {
+        let prev = if let Some(slot) = self.fast.get_mut(id as usize) {
+            slot.replace(op)
+        } else {
+            self.overflow.insert(id, op)
+        };
+        if prev.is_none() {
+            self.count += 1;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u16) -> Option<Qcow2InFlight> {
+        let prev = if let Some(slot) = self.fast.get_mut(id as usize) {
+            slot.take()
+        } else {
+            self.overflow.remove(&id)
+        };
+        if prev.is_some() {
+            self.count -= 1;
+        }
+        prev
+    }
+
+    fn clear(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        for slot in self.fast.iter_mut() {
+            *slot = None;
+        }
+        self.overflow.clear();
+        self.count = 0;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -359,7 +419,7 @@ fn build_fsync_sqe(fd: UringFd) -> Sqe {
 #[derive(Debug)]
 struct UringState {
     fixed_fd: Option<u32>,
-    qcow2_in_flight: HashMap<u16, Qcow2InFlight>,
+    qcow2_in_flight: InFlightTable,
 }
 
 #[cfg(target_os = "linux")]
@@ -367,7 +427,7 @@ impl UringState {
     fn new() -> Self {
         Self {
             fixed_fd: None,
-            qcow2_in_flight: HashMap::new(),
+            qcow2_in_flight: InFlightTable::new(),
         }
     }
 }
@@ -855,9 +915,13 @@ impl VirtioIoUring for Block {
                 },
             ) => match img.map_contiguous_extent(offset, info.total_len, false) {
                 Ok(Some(host_offset)) if info.is_aligned(host_offset, img.dio_align()) => {
-                    self.uring
-                        .qcow2_in_flight
-                        .insert(chain_id, Qcow2InFlight::Read { host_offset });
+                    self.uring.qcow2_in_flight.insert(
+                        chain_id,
+                        Qcow2InFlight::Read {
+                            host_offset,
+                            total_len: info.total_len as u32,
+                        },
+                    );
                     Ok(BufferAction::Sqe(build_read_sqe(
                         fd,
                         data,
@@ -899,9 +963,13 @@ impl VirtioIoUring for Block {
                 },
             ) => match img.map_contiguous_extent(offset, info.total_len, true) {
                 Ok(Some(host_offset)) if info.is_aligned(host_offset, img.dio_align()) => {
-                    self.uring
-                        .qcow2_in_flight
-                        .insert(chain_id, Qcow2InFlight::Write { host_offset });
+                    self.uring.qcow2_in_flight.insert(
+                        chain_id,
+                        Qcow2InFlight::Write {
+                            host_offset,
+                            total_len: info.total_len as u32,
+                        },
+                    );
                     Ok(BufferAction::Sqe(build_write_sqe(
                         fd,
                         data,
@@ -958,7 +1026,7 @@ impl VirtioIoUring for Block {
         };
 
         if let BlkBackend::Qcow2(img) = &self.disk {
-            let Some(op) = self.uring.qcow2_in_flight.remove(&chain.id()) else {
+            let Some(op) = self.uring.qcow2_in_flight.remove(chain.id()) else {
                 return error::InvalidBuffer.fail();
             };
             let [data_in @ .., status_buf] = &mut chain.writable[..] else {
@@ -968,13 +1036,15 @@ impl VirtioIoUring for Block {
                 return error::InvalidBuffer.fail();
             };
             return match op {
-                Qcow2InFlight::Read { host_offset } => {
+                Qcow2InFlight::Read {
+                    host_offset,
+                    total_len,
+                } => {
                     let Ok(filled) = usize::try_from(result) else {
                         *status = Status::IOERR.into();
                         return Ok(1);
                     };
-                    let total_len: usize = data_in.iter().map(|s| s.len()).sum();
-                    if filled < total_len
+                    if filled < total_len as usize
                         && let Err(e) = blk::read_at_zero_eof_vectored(
                             img.locked_file(),
                             data_in,
@@ -987,28 +1057,30 @@ impl VirtioIoUring for Block {
                         return Ok(1);
                     }
                     *status = Status::OK.into();
-                    Ok(total_len as u32 + 1)
+                    Ok(total_len + 1)
                 }
-                Qcow2InFlight::Write { host_offset } => {
+                Qcow2InFlight::Write {
+                    host_offset,
+                    total_len,
+                } => {
                     let Ok(written) = usize::try_from(result) else {
                         *status = Status::IOERR.into();
                         return Ok(1);
                     };
-                    let [_, data_out @ ..] = &chain.readable[..] else {
-                        return error::InvalidBuffer.fail();
-                    };
-                    let total_len: usize = data_out.iter().map(|s| s.len()).sum();
-                    if written < total_len
-                        && let Err(e) = blk::write_all_vectored_at(
+                    if written < total_len as usize {
+                        let [_, data_out @ ..] = &chain.readable[..] else {
+                            return error::InvalidBuffer.fail();
+                        };
+                        if let Err(e) = blk::write_all_vectored_at(
                             img.locked_file(),
                             data_out,
                             host_offset,
                             written,
-                        )
-                    {
-                        log::error!("{}: queue-{q_index} write: {e}", self.name);
-                        *status = Status::IOERR.into();
-                        return Ok(1);
+                        ) {
+                            log::error!("{}: queue-{q_index} write: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            return Ok(1);
+                        }
                     }
                     *status = Status::OK.into();
                     Ok(1)
