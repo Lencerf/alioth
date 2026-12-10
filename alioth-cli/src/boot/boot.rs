@@ -225,6 +225,7 @@ fn parse_blk_arg(arg: &str, objects: &HashMap<&str, &str>) -> BlkSpec {
             path: PathBuf::from(arg).into(),
             format: ImageFormat::Raw,
             readonly: false,
+            direct: false,
             api: WorkerApi::Mio,
         })
     }

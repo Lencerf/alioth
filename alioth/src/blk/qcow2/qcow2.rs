@@ -22,18 +22,17 @@ use std::fmt::{self, Debug};
 use std::fs::File;
 use std::io::{self, ErrorKind, IoSlice, IoSliceMut};
 use std::mem::{self, offset_of};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
 use miniz_oxide::inflate::core::{self, DecompressorOxide};
 use snafu::ResultExt;
-use zerocopy::{FromZeros, IntoBytes};
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use crate::blk::qcow2::cache::TableCache;
 use crate::blk::qcow2::refcount::RefcountTable;
-use crate::blk::{self, BufCursor, LockedFile, Result, SECTOR_SIZE, error};
+use crate::blk::{self, AlignedBuf, BufCursor, LockedFile, Result, SECTOR_SIZE, error};
 use crate::utils::endian::Bu64;
 
 const L2_CACHE_CAPACITY: usize = 64;
@@ -78,10 +77,10 @@ struct Qcow2Inner {
     l1_table_offset: u64,
     l1_table: Vec<u64>,
     l2_entries: u64,
-    l2_cache: TableCache<Box<[Bu64]>>,
+    l2_cache: TableCache<AlignedBuf>,
     backing: Option<Backing>,
     decompressor: Option<Box<DecompressorOxide>>,
-    cluster_buf: Vec<u8>,
+    cluster_buf: AlignedBuf,
     compressed_buf: Vec<u8>,
 }
 
@@ -112,10 +111,14 @@ impl Debug for Qcow2 {
 
 impl Qcow2 {
     pub fn open(path: &Path, readonly: bool) -> Result<Self> {
-        Self::open_with_depth(path, readonly, 0)
+        Self::open_direct(path, readonly, false)
     }
 
-    fn open_with_depth(path: &Path, readonly: bool, depth: usize) -> Result<Self> {
+    pub fn open_direct(path: &Path, readonly: bool, direct: bool) -> Result<Self> {
+        Self::open_with_depth(path, readonly, direct, 0)
+    }
+
+    fn open_with_depth(path: &Path, readonly: bool, direct: bool, depth: usize) -> Result<Self> {
         if depth > MAX_BACKING_DEPTH {
             return error::BackingDepthExceeded {
                 depth: MAX_BACKING_DEPTH,
@@ -123,9 +126,9 @@ impl Qcow2 {
             .fail();
         }
 
-        let file = blk::open_locked(path, readonly)?;
+        let file = blk::open_locked(path, readonly, direct)?;
         let mut hdr = Qcow2Hdr::new_zeroed();
-        file.read_exact_at(&mut hdr.as_mut_bytes()[..QCOW2_V2_HDR_SIZE], 0)?;
+        blk::read_exact_at_locked(&file, &mut hdr.as_mut_bytes()[..QCOW2_V2_HDR_SIZE], 0)?;
         if hdr.magic != QCOW2_MAGIC {
             return error::InvalidMagic {
                 magic: QCOW2_MAGIC,
@@ -157,7 +160,8 @@ impl Qcow2 {
         let (header_length, refcount_order) = if version == 2 {
             (QCOW2_V2_HDR_SIZE as u32, 4)
         } else {
-            file.read_exact_at(
+            blk::read_exact_at_locked(
+                &file,
                 &mut hdr.as_mut_bytes()[QCOW2_V2_HDR_SIZE..QCOW2_V3_MIN_HDR_SIZE],
                 QCOW2_V2_HDR_SIZE as u64,
             )?;
@@ -173,7 +177,8 @@ impl Qcow2 {
             }
             if (header_length as usize) > QCOW2_V3_MIN_HDR_SIZE {
                 let extra_end = (header_length as usize).min(size_of::<Qcow2Hdr>());
-                file.read_exact_at(
+                blk::read_exact_at_locked(
+                    &file,
                     &mut hdr.as_mut_bytes()[QCOW2_V3_MIN_HDR_SIZE..extra_end],
                     QCOW2_V3_MIN_HDR_SIZE as u64,
                 )?;
@@ -213,7 +218,8 @@ impl Qcow2 {
             // auto-clear feature bits must clear them first.
             if !readonly && hdr.autoclear_features.to_ne() != 0 {
                 let zero = Bu64::from(0);
-                file.write_all_at(
+                blk::write_all_at_locked(
+                    &file,
                     zero.as_bytes(),
                     offset_of!(Qcow2Hdr, autoclear_features) as u64,
                 )?;
@@ -238,6 +244,7 @@ impl Qcow2 {
             backing_file_size,
             cluster_size,
             backing_format.as_deref(),
+            direct,
             depth,
         )?;
 
@@ -280,7 +287,7 @@ impl Qcow2 {
                 .fail();
             }
             let mut raw = vec![Bu64::new_zeroed(); l1_size as usize];
-            blk::read_at_zero_eof(&file, raw.as_mut_bytes(), l1_table_offset)?;
+            blk::read_at_zero_eof_locked(&file, raw.as_mut_bytes(), l1_table_offset)?;
             let mut table = Vec::with_capacity(l1_size as usize);
             for entry in raw {
                 let val = entry.to_ne();
@@ -322,7 +329,7 @@ impl Qcow2 {
                 l2_cache: TableCache::new(L2_CACHE_CAPACITY),
                 backing,
                 decompressor: None,
-                cluster_buf: Vec::new(),
+                cluster_buf: AlignedBuf::default(),
                 compressed_buf: Vec::new(),
             },
             refcounts,
@@ -342,6 +349,15 @@ impl Qcow2 {
     }
 
     pub fn file(&self) -> &File {
+        &self.inner.file
+    }
+
+    pub fn dio_align(&self) -> usize {
+        self.inner.file.dio_align()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn locked_file(&self) -> &LockedFile {
         &self.inner.file
     }
 
@@ -680,7 +696,7 @@ impl Qcow2Inner {
         refcounts.flush(&self.file)?;
         let file = &self.file;
         self.l2_cache
-            .flush_dirty(|off, table| file.write_all_at(table.as_bytes(), off))
+            .flush_dirty(|off, table| blk::write_all_at_locked(file, table, off))
     }
 
     fn read_backing_vectored(
@@ -711,21 +727,21 @@ impl Qcow2Inner {
         &mut self,
         refcounts: Option<&mut RefcountTable>,
         l2_offset: u64,
-    ) -> io::Result<&mut Box<[Bu64]>> {
-        let l2_entries = self.l2_entries as usize;
+    ) -> io::Result<&mut AlignedBuf> {
+        let cluster_size = self.cluster_size as usize;
         let file = &self.file;
         self.l2_cache.get_or_load(
             l2_offset,
             || {
-                let mut buf = vec![Bu64::new_zeroed(); l2_entries].into_boxed_slice();
-                blk::read_at_zero_eof(file, buf.as_mut_bytes(), l2_offset)?;
+                let mut buf = AlignedBuf::new_zeroed(cluster_size);
+                blk::read_at_zero_eof_locked(file, &mut buf, l2_offset)?;
                 Ok::<_, io::Error>(buf)
             },
             |evict_off, evict_table| {
                 if let Some(rc) = refcounts {
                     rc.flush(file)?;
                 }
-                file.write_all_at(evict_table.as_bytes(), evict_off)
+                blk::write_all_at_locked(file, evict_table, evict_off)
             },
         )
     }
@@ -737,7 +753,7 @@ impl Qcow2Inner {
         l2_idx: usize,
     ) -> io::Result<u64> {
         let table = self.load_l2_table(refcounts, l2_offset)?;
-        Ok(table[l2_idx].to_ne())
+        Ok(<[Bu64]>::ref_from_bytes(table).unwrap()[l2_idx].to_ne())
     }
 
     fn write_l2_entry(
@@ -748,7 +764,7 @@ impl Qcow2Inner {
         val: u64,
     ) -> io::Result<()> {
         let table = self.load_l2_table(Some(refcounts), l2_offset)?;
-        table[l2_idx] = Bu64::from(val);
+        <[Bu64]>::mut_from_bytes(table).unwrap()[l2_idx] = Bu64::from(val);
         self.l2_cache.mark_dirty(l2_offset);
         Ok(())
     }
@@ -774,7 +790,8 @@ impl Qcow2Inner {
                 }
                 let updated = l2_offset | QCOW2_OFLAG_COPIED;
                 let raw = Bu64::from(updated);
-                self.file.write_all_at(
+                blk::write_all_at_locked(
+                    &self.file,
                     raw.as_bytes(),
                     self.l1_table_offset + l1_idx as u64 * size_of::<Bu64>() as u64,
                 )?;
@@ -786,19 +803,20 @@ impl Qcow2Inner {
         let new_l2_offset = refcounts.alloc_cluster(&self.file)?;
         // Persist refcount update for the new L2 cluster before L1 points to it.
         refcounts.flush(&self.file)?;
-        let zeroed = vec![Bu64::new_zeroed(); self.l2_entries as usize].into_boxed_slice();
-        self.file.write_all_at(zeroed.as_bytes(), new_l2_offset)?;
+        let zeroed = AlignedBuf::new_zeroed(self.cluster_size as usize);
+        blk::write_all_at_locked(&self.file, &zeroed, new_l2_offset)?;
         let file = &self.file;
         self.l2_cache.insert_with_evict(
             new_l2_offset,
             zeroed,
             false,
-            |evict_off, evict_table| file.write_all_at(evict_table.as_bytes(), evict_off),
+            |evict_off, evict_table| blk::write_all_at_locked(file, evict_table, evict_off),
         )?;
 
         let new_l1 = new_l2_offset | QCOW2_OFLAG_COPIED;
         let raw = Bu64::from(new_l1);
-        self.file.write_all_at(
+        blk::write_all_at_locked(
+            &self.file,
             raw.as_bytes(),
             self.l1_table_offset + l1_idx as u64 * size_of::<Bu64>() as u64,
         )?;
@@ -857,7 +875,7 @@ impl Qcow2Inner {
                                 bufs,
                                 &mut self.cluster_buf[in_cluster..in_cluster + chunk_len],
                             );
-                            self.file.write_all_at(&self.cluster_buf, old_offset)?;
+                            blk::write_all_at_locked(&self.file, &self.cluster_buf, old_offset)?;
                         }
                         return self.write_l2_entry(
                             refcounts,
@@ -897,7 +915,7 @@ impl Qcow2Inner {
         if is_full_cluster {
             blk::pwritev_all_cursor(&self.file, bufs, cursor, chunk_len, new_offset)?;
         } else {
-            self.file.write_all_at(&self.cluster_buf, new_offset)?;
+            blk::write_all_at_locked(&self.file, &self.cluster_buf, new_offset)?;
         }
         self.write_l2_entry(
             refcounts,
@@ -931,7 +949,7 @@ impl Qcow2Inner {
                 self.cluster_buf = tmp;
                 res?;
             } else {
-                blk::read_at_zero_eof(
+                blk::read_at_zero_eof_locked(
                     &self.file,
                     &mut self.cluster_buf,
                     std_desc.cluster_offset(),
@@ -965,7 +983,7 @@ impl Qcow2Inner {
     fn ensure_cluster_buf(&mut self) {
         let cluster_size = self.cluster_size as usize;
         if self.cluster_buf.len() != cluster_size {
-            self.cluster_buf.resize(cluster_size, 0);
+            self.cluster_buf = AlignedBuf::new_zeroed(cluster_size);
         }
     }
 
@@ -975,24 +993,8 @@ impl Qcow2Inner {
         if self.compressed_buf.len() < csize {
             self.compressed_buf.resize(csize, 0);
         }
-        let mut read_len = 0;
-        while read_len < csize {
-            let Some(pos) = coffset.checked_add(read_len as u64) else {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "compressed cluster offset overflow",
-                ));
-            };
-            match self
-                .file
-                .read_at(&mut self.compressed_buf[read_len..csize], pos)
-            {
-                Ok(0) => break,
-                Ok(n) => read_len += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        let read_len =
+            blk::read_at_locked_count(&self.file, &mut self.compressed_buf[..csize], coffset)?;
         if read_len == 0 {
             return Err(io::Error::new(
                 ErrorKind::UnexpectedEof,
@@ -1030,7 +1032,7 @@ impl Qcow2Inner {
 }
 
 fn parse_backing_format(
-    file: &File,
+    file: &LockedFile,
     header_length: u32,
     backing_file_offset: u64,
     cluster_size: u64,
@@ -1045,7 +1047,7 @@ fn parse_backing_format(
 
     while pos + size_of::<Qcow2ExtHdr>() as u64 <= limit {
         let mut ext_hdr = Qcow2ExtHdr::new_zeroed();
-        blk::read_at_zero_eof(file, ext_hdr.as_mut_bytes(), pos)?;
+        blk::read_at_zero_eof_locked(file, ext_hdr.as_mut_bytes(), pos)?;
         let ext_type = Qcow2ExtType::from(ext_hdr.magic.to_ne());
         if ext_type == Qcow2ExtType::END {
             break;
@@ -1066,7 +1068,7 @@ fn parse_backing_format(
         }
         if ext_type == Qcow2ExtType::BACKING_FILE_FORMAT {
             let mut fmt_bytes = vec![0u8; ext_len as usize];
-            file.read_exact_at(&mut fmt_bytes, data_pos)?;
+            blk::read_exact_at_locked(file, &mut fmt_bytes, data_pos)?;
             let Ok(fmt) = String::from_utf8(fmt_bytes) else {
                 return error::CorruptImage {
                     reason: "backing file format extension is not valid UTF-8",
@@ -1089,13 +1091,14 @@ fn parse_backing_format(
 
 #[allow(clippy::too_many_arguments)]
 fn open_backing(
-    file: &File,
+    file: &LockedFile,
     overlay_path: &Path,
     header_length: u32,
     backing_file_offset: u64,
     backing_file_size: u32,
     cluster_size: u64,
     backing_format: Option<&str>,
+    direct: bool,
     depth: usize,
 ) -> Result<Option<Backing>> {
     if backing_file_offset == 0 {
@@ -1121,7 +1124,7 @@ fn open_backing(
     }
 
     let mut name_bytes = vec![0u8; backing_file_size as usize];
-    file.read_exact_at(&mut name_bytes, backing_file_offset)?;
+    blk::read_exact_at_locked(file, &mut name_bytes, backing_file_offset)?;
     let Ok(name) = String::from_utf8(name_bytes) else {
         return error::CorruptImage {
             reason: "backing file name is not valid UTF-8",
@@ -1141,11 +1144,11 @@ fn open_backing(
 
     match backing_format {
         Some("qcow2") => {
-            let img = Qcow2::open_with_depth(&resolved, true, depth + 1)?;
+            let img = Qcow2::open_with_depth(&resolved, true, direct, depth + 1)?;
             Ok(Some(Backing::Qcow2(Box::new(img))))
         }
         Some("raw") | None => {
-            let backing_file = blk::open_locked(&resolved, true)?;
+            let backing_file = blk::open_locked(&resolved, true, direct)?;
             let size = backing_file
                 .metadata()
                 .context(error::AccessFile {

@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::mem::offset_of;
-use std::os::unix::fs::FileExt;
 
 use zerocopy::{FromZeros, IntoBytes};
 
@@ -24,7 +22,7 @@ use crate::blk::qcow2::format::{
     QCOW2_MAX_HOST_OFFSET, QCOW2_MAX_REFCOUNT_TABLE_BYTES, QCOW2_REFCOUNT_TABLE_OFFSET_MASK,
     Qcow2Hdr,
 };
-use crate::blk::{self, Result, error};
+use crate::blk::{self, AlignedBuf, LockedFile, Result, error};
 use crate::utils::endian::Bu64;
 
 const REFCOUNT_BLOCK_CACHE_CAPACITY: usize = 16;
@@ -39,13 +37,13 @@ pub(super) struct RefcountTable {
     refcount_order: u32,
     rb_entries: u64,
     max_refcount: u64,
-    cache: TableCache<Box<[u8]>>,
+    cache: TableCache<AlignedBuf>,
     free_cluster_index: u64,
 }
 
 impl RefcountTable {
     pub(super) fn load(
-        file: &File,
+        file: &LockedFile,
         table_offset: u64,
         table_clusters: u32,
         cluster_bits: u32,
@@ -73,7 +71,7 @@ impl RefcountTable {
         }
         let entries = (table_bytes / size_of::<Bu64>() as u64) as usize;
         let mut raw = vec![Bu64::new_zeroed(); entries];
-        blk::read_at_zero_eof(file, raw.as_mut_bytes(), table_offset)?;
+        blk::read_at_zero_eof_locked(file, raw.as_mut_bytes(), table_offset)?;
 
         let mut table = Vec::with_capacity(entries);
         for entry in raw {
@@ -127,26 +125,30 @@ impl RefcountTable {
         self.cache.dirty_count()
     }
 
-    pub(super) fn flush(&mut self, file: &File) -> io::Result<()> {
+    pub(super) fn flush(&mut self, file: &LockedFile) -> io::Result<()> {
         self.cache
-            .flush_dirty(|off, buf| file.write_all_at(buf, off))
+            .flush_dirty(|off, buf| blk::write_all_at_locked(file, buf, off))
     }
 
-    fn load_block(&mut self, file: &File, rb_offset: u64) -> io::Result<&mut [u8]> {
+    fn load_block(&mut self, file: &LockedFile, rb_offset: u64) -> io::Result<&mut [u8]> {
         let cluster_size = self.cluster_size as usize;
         let block = self.cache.get_or_load(
             rb_offset,
             || {
-                let mut buf = vec![0u8; cluster_size].into_boxed_slice();
-                blk::read_at_zero_eof(file, &mut buf, rb_offset)?;
+                let mut buf = AlignedBuf::new_zeroed(cluster_size);
+                blk::read_at_zero_eof_locked(file, &mut buf, rb_offset)?;
                 Ok::<_, io::Error>(buf)
             },
-            |evict_off, evict_buf| file.write_all_at(evict_buf, evict_off),
+            |evict_off, evict_buf| blk::write_all_at_locked(file, evict_buf, evict_off),
         )?;
         Ok(block.as_mut())
     }
 
-    pub(super) fn get_refcount(&mut self, file: &File, cluster_index: u64) -> io::Result<u64> {
+    pub(super) fn get_refcount(
+        &mut self,
+        file: &LockedFile,
+        cluster_index: u64,
+    ) -> io::Result<u64> {
         let rt_idx = (cluster_index / self.rb_entries) as usize;
         let rb_idx = (cluster_index % self.rb_entries) as usize;
         let Some(&rb_offset) = self.table.get(rt_idx) else {
@@ -164,7 +166,7 @@ impl RefcountTable {
     /// writeback refcount block cache.
     pub(super) fn update_refcount(
         &mut self,
-        file: &File,
+        file: &LockedFile,
         cluster_index: u64,
         delta: i64,
     ) -> io::Result<u64> {
@@ -216,7 +218,7 @@ impl RefcountTable {
 
     /// Allocates a single free host cluster, sets its refcount to 1 in the
     /// writeback refcount block cache, and returns its host byte offset.
-    pub(super) fn alloc_cluster(&mut self, file: &File) -> io::Result<u64> {
+    pub(super) fn alloc_cluster(&mut self, file: &LockedFile) -> io::Result<u64> {
         let mut c = self.free_cluster_index.max(1);
         loop {
             let Some(host_off) = c.checked_shl(self.cluster_bits) else {
@@ -265,7 +267,7 @@ impl RefcountTable {
 
     /// Allocates a new refcount block for `table[rt_idx] == 0` and immediately
     /// allocates one data/metadata cluster from it.
-    fn alloc_in_new_block(&mut self, file: &File, rt_idx: usize) -> io::Result<u64> {
+    fn alloc_in_new_block(&mut self, file: &LockedFile, rt_idx: usize) -> io::Result<u64> {
         let block_start = rt_idx as u64 * self.rb_entries;
         let rb_cluster = block_start.max(1);
         let data_cluster = rb_cluster + 1;
@@ -277,7 +279,7 @@ impl RefcountTable {
         }
 
         let rb_offset = rb_cluster << self.cluster_bits;
-        let mut block = vec![0u8; self.cluster_size as usize].into_boxed_slice();
+        let mut block = AlignedBuf::new_zeroed(self.cluster_size as usize);
         write_entry(
             &mut block,
             (rb_cluster - block_start) as usize,
@@ -290,15 +292,16 @@ impl RefcountTable {
             self.refcount_order,
             1,
         );
-        file.write_all_at(&block, rb_offset)?;
+        blk::write_all_at_locked(file, &block, rb_offset)?;
         self.cache
             .insert_with_evict(rb_offset, block, false, |evict_off, evict_buf| {
-                file.write_all_at(evict_buf, evict_off)
+                blk::write_all_at_locked(file, evict_buf, evict_off)
             })?;
 
         self.table[rt_idx] = rb_offset;
         let entry = Bu64::from(rb_offset);
-        file.write_all_at(
+        blk::write_all_at_locked(
+            file,
             entry.as_bytes(),
             self.table_offset + rt_idx as u64 * size_of::<Bu64>() as u64,
         )?;
@@ -308,7 +311,7 @@ impl RefcountTable {
 
     /// Relocates and expands the refcount table so it covers at least
     /// `required_rt_idx`, freeing the old refcount table clusters afterward.
-    fn grow_table(&mut self, file: &File, required_rt_idx: usize) -> io::Result<()> {
+    fn grow_table(&mut self, file: &LockedFile, required_rt_idx: usize) -> io::Result<()> {
         self.flush(file)?;
         let entries_per_cluster = (self.cluster_size / size_of::<Bu64>() as u64) as usize;
         let old_rt_entries = self.table.len();
@@ -360,7 +363,7 @@ impl RefcountTable {
             let rb_offset = rb_cluster << self.cluster_bits;
             new_table[old_rt_entries + i as usize] = rb_offset;
 
-            let mut block = vec![0u8; self.cluster_size as usize].into_boxed_slice();
+            let mut block = AlignedBuf::new_zeroed(self.cluster_size as usize);
             let block_start = (old_rt_entries as u64 + i) * self.rb_entries;
             let used_end =
                 (first_free_cluster + total_new_clusters).min(block_start + self.rb_entries);
@@ -372,17 +375,17 @@ impl RefcountTable {
                     1,
                 );
             }
-            file.write_all_at(&block, rb_offset)?;
+            blk::write_all_at_locked(file, &block, rb_offset)?;
             self.cache
                 .insert_with_evict(rb_offset, block, false, |evict_off, evict_buf| {
-                    file.write_all_at(evict_buf, evict_off)
+                    blk::write_all_at_locked(file, evict_buf, evict_off)
                 })?;
         }
 
         // Write the new refcount table contiguously starting at `first_free_cluster`.
         let new_rt_offset = first_free_cluster << self.cluster_bits;
         let raw_table: Vec<Bu64> = new_table.iter().copied().map(Bu64::from).collect();
-        file.write_all_at(raw_table.as_bytes(), new_rt_offset)?;
+        blk::write_all_at_locked(file, raw_table.as_bytes(), new_rt_offset)?;
 
         // Update refcount_table_offset and refcount_table_clusters in the header.
         const RT_OFFSET_POS: u64 = offset_of!(Qcow2Hdr, refcount_table_offset) as u64;
@@ -393,7 +396,7 @@ impl RefcountTable {
         let mut hdr_patch = [0u8; 12];
         hdr_patch[..8].copy_from_slice(&new_rt_offset.to_be_bytes());
         hdr_patch[8..12].copy_from_slice(&(new_rt_clusters as u32).to_be_bytes());
-        file.write_all_at(&hdr_patch, RT_OFFSET_POS)?;
+        blk::write_all_at_locked(file, &hdr_patch, RT_OFFSET_POS)?;
 
         self.table = new_table;
         self.table_offset = new_rt_offset;

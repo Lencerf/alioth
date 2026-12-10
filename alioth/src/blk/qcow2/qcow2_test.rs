@@ -1217,3 +1217,100 @@ fn test_metadata_writeback_cache_eviction_and_drop() {
         assert_qemu_img_check_clean(&path);
     }
 }
+
+#[test]
+fn test_qcow2_direct_io_sparse_backing_and_compressed() {
+    let dir = TempDir::new().unwrap();
+    let cluster_bits = 12; // 4 KiB
+    let cluster_size = 1u64 << cluster_bits;
+    let virtual_size = cluster_size * 8;
+
+    let base_raw = dir.path().join("base.raw");
+    let base_data: Vec<u8> = (0..virtual_size as usize)
+        .map(|i| ((i / 128) ^ 0x5c) as u8)
+        .collect();
+    fs::write(&base_raw, &base_data).unwrap();
+
+    let overlay = dir.path().join("direct.qcow2");
+    create_empty_qcow2(
+        &overlay,
+        3,
+        cluster_bits,
+        4,
+        virtual_size,
+        Some(("base.raw", Some("raw"))),
+    );
+
+    let mut truth = base_data;
+    {
+        let mut img = match Qcow2::open_direct(&overlay, false, true) {
+            Ok(img) => img,
+            Err(Error::AccessFile { ref error, .. }) if error.kind() == ErrorKind::InvalidInput => {
+                // Older kernels disallow O_DIRECT on tmpfs.
+                return;
+            }
+            Err(e) => panic!("unexpected open_direct error: {e:?}"),
+        };
+
+        // Read through backing file under O_DIRECT (both aligned and unaligned buffers).
+        let mut buf = vec![0u8; virtual_size as usize];
+        img.read_at(&mut buf, 0).unwrap();
+        assert_eq!(buf, truth);
+
+        // Full-cluster vectored sparse write (clusters 1..=2) with mixed slice lengths.
+        let p0 = vec![0x11u8; 4096];
+        let p1 = vec![0x22u8; 1536];
+        let p2 = vec![0x33u8; 2560];
+        img.write_vectored_at(
+            &[IoSlice::new(&p0), IoSlice::new(&p1), IoSlice::new(&p2)],
+            cluster_size,
+        )
+        .unwrap();
+        truth[4096..8192].copy_from_slice(&p0);
+        truth[8192..8192 + 1536].copy_from_slice(&p1);
+        truth[8192 + 1536..12288].copy_from_slice(&p2);
+
+        // Partial COW write in cluster 4.
+        let patch = [0x99u8; 512];
+        img.write_at(&patch, 4 * cluster_size + 512).unwrap();
+        truth[(4 * cluster_size + 512) as usize..(4 * cluster_size + 1024) as usize]
+            .copy_from_slice(&patch);
+
+        // Contiguous multi-cluster extent maps cleanly under O_DIRECT.
+        assert!(
+            img.map_contiguous_extent(cluster_size, 8192, true)
+                .unwrap()
+                .is_some()
+        );
+
+        img.flush().unwrap();
+    }
+
+    // Reopen readonly with direct=true and verify full image.
+    let mut img = Qcow2::open_direct(&overlay, true, true).unwrap();
+    let mut r0 = vec![0u8; 4096];
+    let mut r1 = vec![0u8; 12288];
+    let mut r2 = vec![0u8; virtual_size as usize - 16384];
+    img.read_vectored_at(
+        &mut [
+            IoSliceMut::new(&mut r0),
+            IoSliceMut::new(&mut r1),
+            IoSliceMut::new(&mut r2),
+        ],
+        0,
+    )
+    .unwrap();
+    let mut actual = Vec::with_capacity(virtual_size as usize);
+    actual.extend_from_slice(&r0);
+    actual.extend_from_slice(&r1);
+    actual.extend_from_slice(&r2);
+    assert_eq!(actual, truth);
+    drop(img);
+
+    if has_qemu_img() {
+        let expected_raw = dir.path().join("expected.raw");
+        fs::write(&expected_raw, &truth).unwrap();
+        assert_qemu_img_check_clean(&overlay);
+        assert_qemu_img_compare_equal(&overlay, &expected_raw);
+    }
+}

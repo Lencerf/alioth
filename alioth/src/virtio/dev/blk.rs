@@ -152,6 +152,9 @@ pub struct BlkFileSpec {
     /// Set the device as readonly. [default: false]
     #[serde(default)]
     pub readonly: bool,
+    /// Bypass the host page cache (O_DIRECT on Linux, F_NOCACHE on macOS). [default: false]
+    #[serde(default)]
+    pub direct: bool,
     /// System API for asynchronous IO.
     #[serde(default)]
     pub api: WorkerApi,
@@ -172,15 +175,15 @@ enum BlkBackend {
 }
 
 impl BlkBackend {
-    fn open(path: &Path, format: ImageFormat, readonly: bool) -> Result<(Self, u64)> {
+    fn open(path: &Path, format: ImageFormat, readonly: bool, direct: bool) -> Result<(Self, u64)> {
         match format {
             ImageFormat::Raw => {
-                let file = blk::open_locked(path, readonly)?;
+                let file = blk::open_locked(path, readonly, direct)?;
                 let len = file.metadata().context(error::AccessFile { path })?.len();
                 Ok((BlkBackend::Raw(file), len))
             }
             ImageFormat::Qcow2 => {
-                let img = Qcow2::open(path, readonly)?;
+                let img = Qcow2::open_direct(path, readonly, direct)?;
                 let len = img.size();
                 Ok((BlkBackend::Qcow2(Box::new(img)), len))
             }
@@ -293,7 +296,7 @@ pub struct Block {
 
 impl Block {
     pub fn new(spec: BlkFileSpec, name: impl Into<Arc<str>>) -> Result<Self> {
-        let (disk, len) = BlkBackend::open(&spec.path, spec.format, spec.readonly)?;
+        let (disk, len) = BlkBackend::open(&spec.path, spec.format, spec.readonly, spec.direct)?;
         let config = BlockConfig {
             // The device capacity is the virtual disk size rounded up to whole
             // 512-byte sectors, so an unaligned tail (e.g. a 461-byte file)
@@ -581,13 +584,54 @@ impl VirtioIoUring for Block {
         let req = Block::handle_desc(self, chain)?;
         match (&mut self.disk, req) {
             (_, BlkRequest::Done { written }) => Ok(BufferAction::Written(written)),
-            (BlkBackend::Raw(file), BlkRequest::In { data, offset, .. }) => {
-                let fd = Fd(file.as_raw_fd());
-                Ok(BufferAction::Sqe(build_read_sqe(fd, data, offset)))
+            (
+                BlkBackend::Raw(file),
+                BlkRequest::In {
+                    data,
+                    total_len,
+                    offset,
+                    status,
+                },
+            ) => {
+                if blk::is_aligned_iov_mut(offset, data, file.dio_align()) {
+                    let fd = Fd(file.as_raw_fd());
+                    Ok(BufferAction::Sqe(build_read_sqe(fd, data, offset)))
+                } else {
+                    match blk::read_exact_zero_tail_vectored(file, data, offset, 0) {
+                        Ok(()) => {
+                            *status = Status::OK.into();
+                            Ok(BufferAction::Written(total_len as u32 + 1))
+                        }
+                        Err(e) => {
+                            log::error!("{}: read: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            Ok(BufferAction::Written(1))
+                        }
+                    }
+                }
             }
-            (BlkBackend::Raw(file), BlkRequest::Out { data, offset, .. }) => {
-                let fd = Fd(file.as_raw_fd());
-                Ok(BufferAction::Sqe(build_write_sqe(fd, data, offset)))
+            (
+                BlkBackend::Raw(file),
+                BlkRequest::Out {
+                    data,
+                    offset,
+                    status,
+                    ..
+                },
+            ) => {
+                if blk::is_aligned_iov_ref(offset, data, file.dio_align()) {
+                    let fd = Fd(file.as_raw_fd());
+                    Ok(BufferAction::Sqe(build_write_sqe(fd, data, offset)))
+                } else {
+                    match blk::write_all_vectored_at(file, data, offset, 0) {
+                        Ok(()) => *status = Status::OK.into(),
+                        Err(e) => {
+                            log::error!("{}: write: {e}", self.name);
+                            *status = Status::IOERR.into();
+                        }
+                    }
+                    Ok(BufferAction::Written(1))
+                }
             }
             (BlkBackend::Raw(file), BlkRequest::Flush { .. }) => {
                 let fd = Fd(file.as_raw_fd());
@@ -603,16 +647,18 @@ impl VirtioIoUring for Block {
                     status,
                 },
             ) => match img.map_contiguous_extent(offset, total_len, false) {
-                Ok(Some(host_offset)) => {
+                Ok(Some(host_offset))
+                    if blk::is_aligned_iov_mut(host_offset, data, img.dio_align()) =>
+                {
                     let fd = Fd(img.file().as_raw_fd());
                     self.uring
                         .qcow2_in_flight
                         .insert(chain_id, Qcow2InFlight::Read { host_offset });
                     Ok(BufferAction::Sqe(build_read_sqe(fd, data, host_offset)))
                 }
-                Ok(None) => {
+                Ok(_) => {
                     // Drain any in-flight SQEs before running a synchronous
-                    // fragmented/backing/compressed read so ordering is preserved.
+                    // fragmented/backing/compressed/unaligned read so ordering is preserved.
                     if !self.uring.qcow2_in_flight.is_empty() {
                         return Ok(BufferAction::Break);
                     }
@@ -643,15 +689,17 @@ impl VirtioIoUring for Block {
                     status,
                 },
             ) => match img.map_contiguous_extent(offset, total_len, true) {
-                Ok(Some(host_offset)) => {
+                Ok(Some(host_offset))
+                    if blk::is_aligned_iov_ref(host_offset, data, img.dio_align()) =>
+                {
                     let fd = Fd(img.file().as_raw_fd());
                     self.uring
                         .qcow2_in_flight
                         .insert(chain_id, Qcow2InFlight::Write { host_offset });
                     Ok(BufferAction::Sqe(build_write_sqe(fd, data, host_offset)))
                 }
-                Ok(None) => {
-                    // Drain in-flight SQEs before mutating L1/L2/refcount metadata.
+                Ok(_) => {
+                    // Drain in-flight SQEs before mutating L1/L2/refcount metadata or running bounce I/O.
                     if !self.uring.qcow2_in_flight.is_empty() {
                         return Ok(BufferAction::Break);
                     }
@@ -718,8 +766,12 @@ impl VirtioIoUring for Block {
                     };
                     let total_len: usize = data_in.iter().map(|s| s.len()).sum();
                     if filled < total_len
-                        && let Err(e) =
-                            blk::read_at_zero_eof_vectored(img.file(), data_in, host_offset, filled)
+                        && let Err(e) = blk::read_at_zero_eof_vectored(
+                            img.locked_file(),
+                            data_in,
+                            host_offset,
+                            filled,
+                        )
                     {
                         log::error!("{}: queue-{q_index} read: {e}", self.name);
                         *status = Status::IOERR.into();
@@ -738,8 +790,12 @@ impl VirtioIoUring for Block {
                     };
                     let total_len: usize = data_out.iter().map(|s| s.len()).sum();
                     if written < total_len
-                        && let Err(e) =
-                            blk::write_all_vectored_at(img.file(), data_out, host_offset, written)
+                        && let Err(e) = blk::write_all_vectored_at(
+                            img.locked_file(),
+                            data_out,
+                            host_offset,
+                            written,
+                        )
                     {
                         log::error!("{}: queue-{q_index} write: {e}", self.name);
                         *status = Status::IOERR.into();

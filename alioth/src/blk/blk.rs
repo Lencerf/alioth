@@ -15,14 +15,26 @@
 #[path = "qcow2/qcow2.rs"]
 pub mod qcow2;
 
+use std::alloc::{self, Layout};
+use std::fmt::{self, Debug};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, IoSlice, IoSliceMut};
+#[cfg(target_os = "linux")]
+use std::mem;
 use std::mem::MaybeUninit;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::ptr::NonNull;
+use std::slice;
 
+#[cfg(target_os = "macos")]
+use libc::F_NOCACHE;
+#[cfg(target_os = "linux")]
+use libc::{AT_EMPTY_PATH, O_DIRECT, STATX_DIOALIGN, statx as Statx};
 use libc::{iovec, off_t};
 use serde::Deserialize;
 use serde_aco::Help;
@@ -35,6 +47,95 @@ use crate::blk::qcow2::{
 use crate::errors::{DebugTrace, trace_error};
 
 pub const SECTOR_SIZE: usize = 1 << 9;
+
+/// Minimum alignment for page-aligned internal block buffers (`O_DIRECT`-ready).
+pub(crate) const DIRECT_ALIGN: usize = 4096;
+
+/// Heap buffer aligned to at least [`DIRECT_ALIGN`] bytes.
+pub(crate) struct AlignedBuf {
+    ptr: NonNull<u8>,
+    len: usize,
+    layout: Layout,
+}
+
+// SAFETY: `AlignedBuf` uniquely owns its heap allocation, like `Box<[u8]>`.
+unsafe impl Send for AlignedBuf {}
+// SAFETY: Shared references only allow immutable slice reads, like `Box<[u8]>`.
+unsafe impl Sync for AlignedBuf {}
+
+impl Default for AlignedBuf {
+    fn default() -> Self {
+        Self::new_zeroed(0)
+    }
+}
+
+impl Debug for AlignedBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignedBuf")
+            .field("len", &self.len)
+            .field("align", &self.layout.align())
+            .finish()
+    }
+}
+
+impl AlignedBuf {
+    pub(crate) fn new_zeroed(len: usize) -> Self {
+        Self::new_zeroed_aligned(len, DIRECT_ALIGN)
+    }
+
+    pub(crate) fn new_zeroed_aligned(len: usize, align: usize) -> Self {
+        let align = align.max(DIRECT_ALIGN);
+        debug_assert!(align.is_power_of_two());
+        if len == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                len: 0,
+                layout: Layout::from_size_align(0, align).unwrap(),
+            };
+        }
+        let alloc_len = len.next_multiple_of(align);
+        let layout = Layout::from_size_align(alloc_len, align).unwrap();
+        // SAFETY: `layout.size() > 0` and `align` is a non-zero power of two.
+        let ptr = unsafe { alloc::alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(ptr) else {
+            alloc::handle_alloc_error(layout);
+        };
+        Self { ptr, len, layout }
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `self.ptr` points to `self.len` initialized bytes owned by `self`.
+            unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+}
+
+impl DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `self.ptr` points to `self.len` initialized bytes uniquely owned by `self`.
+            unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.layout.size() > 0 {
+            // SAFETY: `self.ptr` was allocated with `self.layout` via `alloc_zeroed`.
+            unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Help)]
 pub enum ImageFormat {
@@ -93,56 +194,309 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// An open [`File`] holding an advisory flock that is explicitly released on
 /// drop (avoiding transient lock retention across concurrent `fork`/`exec`).
 #[derive(Debug)]
-pub(crate) struct LockedFile(File);
+pub(crate) struct LockedFile {
+    file: File,
+    /// Required byte alignment for direct I/O (`1` when buffered or unrestricted).
+    dio_align: usize,
+}
+
+impl LockedFile {
+    pub(crate) fn dio_align(&self) -> usize {
+        self.dio_align
+    }
+}
 
 impl Deref for LockedFile {
     type Target = File;
 
     fn deref(&self) -> &File {
-        &self.0
+        &self.file
     }
 }
 
 impl Drop for LockedFile {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
     }
 }
 
-pub(crate) fn open_locked(path: &Path, readonly: bool) -> Result<LockedFile> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(!readonly)
-        .open(path)
-        .context(error::AccessFile { path })?;
+#[cfg(target_os = "linux")]
+fn query_dio_align(file: &File) -> usize {
+    // SAFETY: zeroed `statx` is valid; `c""` with `AT_EMPTY_PATH` queries `file`.
+    let mut stx: Statx = unsafe { mem::zeroed() };
+    let ret = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            AT_EMPTY_PATH,
+            STATX_DIOALIGN,
+            &mut stx,
+        )
+    };
+    if ret == 0 && (stx.stx_mask & STATX_DIOALIGN) != 0 {
+        let align = stx.stx_dio_mem_align.max(stx.stx_dio_offset_align) as usize;
+        if align > 0 && align.is_power_of_two() {
+            return align.max(SECTOR_SIZE);
+        }
+    }
+    DIRECT_ALIGN
+}
+
+#[cfg(target_os = "linux")]
+fn open_file(path: &Path, readonly: bool, direct: bool) -> io::Result<(File, usize)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(!readonly);
+    if direct {
+        opts.custom_flags(O_DIRECT);
+    }
+    let file = opts.open(path)?;
+    let dio_align = if direct { query_dio_align(&file) } else { 1 };
+    Ok((file, dio_align))
+}
+
+#[cfg(target_os = "macos")]
+fn open_file(path: &Path, readonly: bool, direct: bool) -> io::Result<(File, usize)> {
+    let file = OpenOptions::new().read(true).write(!readonly).open(path)?;
+    if direct {
+        // SAFETY: `file` is a valid open descriptor and `F_NOCACHE` takes an integer flag.
+        let ret = unsafe { libc::fcntl(file.as_raw_fd(), F_NOCACHE, 1) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((file, 1))
+}
+
+pub(crate) fn open_locked(path: &Path, readonly: bool, direct: bool) -> Result<LockedFile> {
+    let (file, dio_align) =
+        open_file(path, readonly, direct).context(error::AccessFile { path })?;
     let ctx_lock = error::LockFile { path };
     if readonly {
         file.try_lock_shared().context(ctx_lock)?;
     } else {
         file.try_lock().context(ctx_lock)?;
     }
-    Ok(LockedFile(file))
+    Ok(LockedFile { file, dio_align })
 }
 
-/// Reads `buf.len()` bytes from `file` at `offset`, zero-filling any trailing
-/// bytes that lie past EOF.
-pub(crate) fn read_at_zero_eof(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub(crate) fn is_aligned_slice(offset: u64, ptr: *const u8, len: usize, align: usize) -> bool {
+    if align <= 1 {
+        return true;
+    }
+    let mask = align - 1;
+    (offset & mask as u64) == 0 && (ptr as usize & mask) == 0 && (len & mask) == 0
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_aligned_iov_ref(offset: u64, bufs: &[IoSlice<'_>], align: usize) -> bool {
+    if align <= 1 {
+        return true;
+    }
+    let mask = align - 1;
+    (offset & mask as u64) == 0
+        && bufs
+            .iter()
+            .all(|s| (s.as_ptr() as usize & mask) == 0 && (s.len() & mask) == 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_aligned_iov_mut(offset: u64, bufs: &[IoSliceMut<'_>], align: usize) -> bool {
+    if align <= 1 {
+        return true;
+    }
+    let mask = align - 1;
+    (offset & mask as u64) == 0
+        && bufs
+            .iter()
+            .all(|s| (s.as_ptr() as usize & mask) == 0 && (s.len() & mask) == 0)
+}
+
+fn is_aligned_cursor_ref(
+    offset: u64,
+    bufs: &[IoSlice<'_>],
+    mut cursor: BufCursor,
+    mut len: usize,
+    align: usize,
+) -> bool {
+    if align <= 1 {
+        return true;
+    }
+    let mask = align - 1;
+    if (offset & mask as u64) != 0 || (len & mask) != 0 {
+        return false;
+    }
+    while len > 0 && cursor.idx < bufs.len() {
+        let slice = &bufs[cursor.idx][cursor.off..];
+        let take = len.min(slice.len());
+        if take > 0 && ((slice.as_ptr() as usize & mask) != 0 || (take & mask) != 0) {
+            return false;
+        }
+        len -= take;
+        cursor.idx += 1;
+        cursor.off = 0;
+    }
+    true
+}
+
+fn is_aligned_cursor_mut(
+    offset: u64,
+    bufs: &[IoSliceMut<'_>],
+    mut cursor: BufCursor,
+    mut len: usize,
+    align: usize,
+) -> bool {
+    if align <= 1 {
+        return true;
+    }
+    let mask = align - 1;
+    if (offset & mask as u64) != 0 || (len & mask) != 0 {
+        return false;
+    }
+    while len > 0 && cursor.idx < bufs.len() {
+        let slice = &bufs[cursor.idx][cursor.off..];
+        let take = len.min(slice.len());
+        if take > 0 && ((slice.as_ptr() as usize & mask) != 0 || (take & mask) != 0) {
+            return false;
+        }
+        len -= take;
+        cursor.idx += 1;
+        cursor.off = 0;
+    }
+    true
+}
+
+/// Reads into an already `align`-aligned `buf` at `offset` until either
+/// `buf.len()` bytes have been read or EOF is reached, returning the count read.
+fn read_aligned_until_eof(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+    align: usize,
+) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         let Some(cur_offset) = offset.checked_add(filled as u64) else {
             return Err(ErrorKind::InvalidInput.into());
         };
         match file.read_at(&mut buf[filled..], cur_offset) {
-            Ok(0) => {
-                buf[filled..].fill(0);
-                return Ok(());
+            Ok(0) => return Ok(filled),
+            Ok(n) => {
+                filled += n;
+                if filled < buf.len() && align > 1 && (n & (align - 1)) != 0 {
+                    let end = offset
+                        .checked_add(filled as u64)
+                        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                    if end >= file.metadata()?.len() {
+                        return Ok(filled);
+                    }
+                    // Rare interrupted unaligned short read before EOF: fall back to a
+                    // fresh aligned bounce read for the tail.
+                    let rest_len = buf.len() - filled;
+                    let mask = align as u64 - 1;
+                    let aligned_off = end & !mask;
+                    let lead = (end - aligned_off) as usize;
+                    let aligned_len = lead
+                        .checked_add(rest_len)
+                        .and_then(|v| v.checked_next_multiple_of(align))
+                        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                    let mut tmp = AlignedBuf::new_zeroed_aligned(aligned_len, align);
+                    let got = read_aligned_until_eof(file, &mut tmp, aligned_off, align)?;
+                    let avail = got.saturating_sub(lead).min(rest_len);
+                    buf[filled..filled + avail].copy_from_slice(&tmp[lead..lead + avail]);
+                    return Ok(filled + avail);
+                }
             }
-            Ok(n) => filled += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
+    Ok(filled)
+}
+
+/// Reads up to `buf.len()` bytes from `file` at `offset` (bouncing through an
+/// aligned buffer when `file` uses `O_DIRECT` and the request is unaligned),
+/// returning the number of bytes read before EOF.
+pub(crate) fn read_at_locked_count(
+    file: &LockedFile,
+    buf: &mut [u8],
+    offset: u64,
+) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let align = file.dio_align();
+    if is_aligned_slice(offset, buf.as_ptr(), buf.len(), align) {
+        return read_aligned_until_eof(file, buf, offset, align);
+    }
+    let mask = align as u64 - 1;
+    let aligned_off = offset & !mask;
+    let lead = (offset - aligned_off) as usize;
+    let aligned_len = lead
+        .checked_add(buf.len())
+        .and_then(|v| v.checked_next_multiple_of(align))
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+    let mut tmp = AlignedBuf::new_zeroed_aligned(aligned_len, align);
+    let got = read_aligned_until_eof(file, &mut tmp, aligned_off, align)?;
+    let avail = got.saturating_sub(lead).min(buf.len());
+    buf[..avail].copy_from_slice(&tmp[lead..lead + avail]);
+    Ok(avail)
+}
+
+/// Reads `buf.len()` bytes from `file` at `offset`, zero-filling any trailing
+/// bytes past EOF. Handles `O_DIRECT` alignment transparently.
+pub(crate) fn read_at_zero_eof_locked(
+    file: &LockedFile,
+    buf: &mut [u8],
+    offset: u64,
+) -> io::Result<()> {
+    let got = read_at_locked_count(file, buf, offset)?;
+    if got < buf.len() {
+        buf[got..].fill(0);
+    }
     Ok(())
+}
+
+/// Reads exactly `buf.len()` bytes from `file` at `offset`, returning
+/// [`ErrorKind::UnexpectedEof`] if EOF is reached early. Handles `O_DIRECT`
+/// alignment transparently.
+pub(crate) fn read_exact_at_locked(
+    file: &LockedFile,
+    buf: &mut [u8],
+    offset: u64,
+) -> io::Result<()> {
+    let got = read_at_locked_count(file, buf, offset)?;
+    if got < buf.len() {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+/// Writes all of `buf` to `file` at `offset`, bouncing with read-modify-write
+/// when `file` uses `O_DIRECT` and the request is unaligned.
+pub(crate) fn write_all_at_locked(file: &LockedFile, buf: &[u8], offset: u64) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let align = file.dio_align();
+    if is_aligned_slice(offset, buf.as_ptr(), buf.len(), align) {
+        return file.write_all_at(buf, offset);
+    }
+    let mask = align as u64 - 1;
+    let aligned_off = offset & !mask;
+    let lead = (offset - aligned_off) as usize;
+    let aligned_len = lead
+        .checked_add(buf.len())
+        .and_then(|v| v.checked_next_multiple_of(align))
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+    let mut tmp = AlignedBuf::new_zeroed_aligned(aligned_len, align);
+    if lead > 0 || lead + buf.len() < aligned_len {
+        let got = read_aligned_until_eof(file, &mut tmp, aligned_off, align)?;
+        if got < aligned_len {
+            tmp[got..].fill(0);
+        }
+    }
+    tmp[lead..lead + buf.len()].copy_from_slice(buf);
+    file.write_all_at(&tmp, aligned_off)
 }
 
 /// Completes reading `buf.len()` bytes at `offset`, assuming `filled` bytes
@@ -374,7 +728,7 @@ fn pwritev_once(file: &File, iovs: &[MaybeUninit<iovec>], offset: u64) -> io::Re
 /// Reads `len` bytes from `file` at `offset` into `bufs` starting at `cursor`,
 /// zero-filling any trailing bytes past EOF, and advances `cursor` by `len`.
 pub(crate) fn preadv_zero_eof_cursor(
-    file: &File,
+    file: &LockedFile,
     bufs: &mut [IoSliceMut<'_>],
     cursor: &mut BufCursor,
     mut len: usize,
@@ -386,8 +740,25 @@ pub(crate) fn preadv_zero_eof_cursor(
     cursor.skip_empty_mut(bufs);
     if cursor.idx < bufs.len() && bufs[cursor.idx].len() - cursor.off >= len {
         let slice = &mut bufs[cursor.idx][cursor.off..cursor.off + len];
-        read_at_zero_eof(file, slice, offset)?;
+        read_at_zero_eof_locked(file, slice, offset)?;
         cursor.advance_mut(bufs, len);
+        return Ok(());
+    }
+    let align = file.dio_align();
+    if !is_aligned_cursor_mut(offset, bufs, *cursor, len, align) {
+        let mask = align as u64 - 1;
+        let aligned_off = offset & !mask;
+        let lead = (offset - aligned_off) as usize;
+        let aligned_len = lead
+            .checked_add(len)
+            .and_then(|v| v.checked_next_multiple_of(align))
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        let mut tmp = AlignedBuf::new_zeroed_aligned(aligned_len, align);
+        let got = read_aligned_until_eof(file, &mut tmp, aligned_off, align)?;
+        if got < aligned_len {
+            tmp[got..].fill(0);
+        }
+        cursor.copy_from_slice(bufs, &tmp[lead..lead + len]);
         return Ok(());
     }
     let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
@@ -414,6 +785,13 @@ pub(crate) fn preadv_zero_eof_cursor(
                 offset = offset
                     .checked_add(n as u64)
                     .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                if len > 0 && align > 1 && (n & (align - 1)) != 0 {
+                    if offset >= file.metadata()?.len() {
+                        cursor.fill_zero(bufs, len);
+                        return Ok(());
+                    }
+                    return preadv_zero_eof_cursor(file, bufs, cursor, len, offset);
+                }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -425,7 +803,7 @@ pub(crate) fn preadv_zero_eof_cursor(
 /// Writes `len` bytes from `bufs` starting at `cursor` to `file` at `offset`,
 /// advancing `cursor` by `len`.
 pub(crate) fn pwritev_all_cursor(
-    file: &File,
+    file: &LockedFile,
     bufs: &[IoSlice<'_>],
     cursor: &mut BufCursor,
     mut len: usize,
@@ -437,9 +815,28 @@ pub(crate) fn pwritev_all_cursor(
     cursor.skip_empty_read(bufs);
     if cursor.idx < bufs.len() && bufs[cursor.idx].len() - cursor.off >= len {
         let slice = &bufs[cursor.idx][cursor.off..cursor.off + len];
-        file.write_all_at(slice, offset)?;
+        write_all_at_locked(file, slice, offset)?;
         cursor.advance_read(bufs, len);
         return Ok(());
+    }
+    let align = file.dio_align();
+    if !is_aligned_cursor_ref(offset, bufs, *cursor, len, align) {
+        let mask = align as u64 - 1;
+        let aligned_off = offset & !mask;
+        let lead = (offset - aligned_off) as usize;
+        let aligned_len = lead
+            .checked_add(len)
+            .and_then(|v| v.checked_next_multiple_of(align))
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        let mut tmp = AlignedBuf::new_zeroed_aligned(aligned_len, align);
+        if lead > 0 || lead + len < aligned_len {
+            let got = read_aligned_until_eof(file, &mut tmp, aligned_off, align)?;
+            if got < aligned_len {
+                tmp[got..].fill(0);
+            }
+        }
+        cursor.copy_to_slice(bufs, &mut tmp[lead..lead + len]);
+        return file.write_all_at(&tmp, aligned_off);
     }
     let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
     while len > 0 {
@@ -462,6 +859,9 @@ pub(crate) fn pwritev_all_cursor(
                 offset = offset
                     .checked_add(n as u64)
                     .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                if len > 0 && align > 1 && (n & (align - 1)) != 0 {
+                    return pwritev_all_cursor(file, bufs, cursor, len, offset);
+                }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -474,7 +874,7 @@ pub(crate) fn pwritev_all_cursor(
 /// already been read, zero-filling any trailing bytes past EOF.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_at_zero_eof_vectored(
-    file: &File,
+    file: &LockedFile,
     bufs: &mut [IoSliceMut<'_>],
     offset: u64,
     filled: usize,
@@ -494,12 +894,15 @@ pub(crate) fn read_at_zero_eof_vectored(
 /// Completes a vectored read at `offset` after `filled` bytes have already
 /// been read, zero-padding an unaligned trailing sector (< `SECTOR_SIZE`) past EOF.
 pub(crate) fn read_exact_zero_tail_vectored(
-    file: &File,
+    file: &LockedFile,
     bufs: &mut [IoSliceMut<'_>],
     offset: u64,
     filled: usize,
 ) -> io::Result<()> {
-    if let [single] = bufs {
+    let align = file.dio_align();
+    if align <= 1
+        && let [single] = bufs
+    {
         return read_exact_zero_tail(file, single, offset, filled);
     }
     let total: usize = bufs.iter().map(|s| s.len()).sum();
@@ -512,6 +915,28 @@ pub(crate) fn read_exact_zero_tail_vectored(
     let mut cur_offset = offset
         .checked_add(filled as u64)
         .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+
+    if !is_aligned_cursor_mut(cur_offset, bufs, cursor, remaining, align) {
+        let mask = align as u64 - 1;
+        let aligned_off = cur_offset & !mask;
+        let lead = (cur_offset - aligned_off) as usize;
+        let aligned_len = lead
+            .checked_add(remaining)
+            .and_then(|v| v.checked_next_multiple_of(align))
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        let mut tmp = AlignedBuf::new_zeroed_aligned(aligned_len, align);
+        let got = read_aligned_until_eof(file, &mut tmp, aligned_off, align)?;
+        let avail = got.saturating_sub(lead).min(remaining);
+        let unread = remaining - avail;
+        if unread >= SECTOR_SIZE {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        cursor.copy_from_slice(bufs, &tmp[lead..lead + avail]);
+        if unread > 0 {
+            cursor.fill_zero(bufs, unread);
+        }
+        return Ok(());
+    }
 
     let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
     while remaining > 0 {
@@ -540,6 +965,16 @@ pub(crate) fn read_exact_zero_tail_vectored(
                 cur_offset = cur_offset
                     .checked_add(n as u64)
                     .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                if remaining > 0 && align > 1 && (n & (align - 1)) != 0 {
+                    if cur_offset >= file.metadata()?.len() {
+                        if remaining >= SECTOR_SIZE {
+                            return Err(ErrorKind::UnexpectedEof.into());
+                        }
+                        cursor.fill_zero(bufs, remaining);
+                        return Ok(());
+                    }
+                    return read_exact_zero_tail_vectored(file, bufs, offset, total - remaining);
+                }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -551,7 +986,7 @@ pub(crate) fn read_exact_zero_tail_vectored(
 /// Completes a vectored write at `offset` after `written` bytes have already
 /// been written.
 pub(crate) fn write_all_vectored_at(
-    file: &File,
+    file: &LockedFile,
     bufs: &[IoSlice<'_>],
     offset: u64,
     written: usize,
@@ -563,7 +998,7 @@ pub(crate) fn write_all_vectored_at(
         let Some(cur_offset) = offset.checked_add(written as u64) else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        return file.write_all_at(&single[written..], cur_offset);
+        return write_all_at_locked(file, &single[written..], cur_offset);
     }
     let total: usize = bufs.iter().map(|s| s.len()).sum();
     if written >= total {

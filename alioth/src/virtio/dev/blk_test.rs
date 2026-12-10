@@ -29,10 +29,9 @@ use tempfile::TempDir;
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::blk::qcow2::{QCOW2_MAGIC, Qcow2Compression, Qcow2Hdr};
-use crate::blk::{self, ImageFormat};
+use crate::blk::{self, Error as BlkError, ImageFormat};
 use crate::mem::mapped::{Ram, RamBus};
 use crate::utils::endian::Bu64;
-use crate::virtio::VirtioFeature;
 use crate::virtio::dev::blk::{
     BlkFileSpec, Block, BlockFeature, Request, RequestType, SECTOR_SIZE, SEG_MAX, Status,
 };
@@ -46,6 +45,7 @@ use crate::virtio::tests::{self, DATA_ADDR, FakeIrqSender};
 use crate::virtio::worker::WorkerApi;
 #[cfg(target_os = "linux")]
 use crate::virtio::worker::io_uring::{BufferAction, VirtioIoUring};
+use crate::virtio::{Error as VirtioError, Result as VirtioResult, VirtioFeature};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const REQ_ADDR: u64 = DATA_ADDR;
@@ -66,14 +66,24 @@ impl BlkWorker {
     }
 
     fn spawn_with_format(path: &Path, format: ImageFormat, readonly: bool, api: WorkerApi) -> Self {
+        Self::try_spawn(path, format, readonly, false, api).unwrap()
+    }
+
+    fn try_spawn(
+        path: &Path,
+        format: ImageFormat,
+        readonly: bool,
+        direct: bool,
+        api: WorkerApi,
+    ) -> VirtioResult<Self> {
         let dev = BlkFileSpec {
             path: Box::from(path),
             format,
             readonly,
+            direct,
             api,
         }
-        .build("blk")
-        .unwrap();
+        .build("blk")?;
         let ram_bus = Arc::new(tests::fixture_ram_bus());
         let regs: Arc<[QueueReg]> = Arc::from(tests::fixture_queues(1));
         let (event_tx, event_rx) = flume::unbounded();
@@ -94,13 +104,13 @@ impl BlkWorker {
             notifiers: None,
         };
         assert!(ctl.wake(WakeEvent::Start { param }));
-        Self {
+        Ok(Self {
             ram_bus,
             regs,
             ctl,
             irq_rx,
             handle,
-        }
+        })
     }
 
     fn run<F>(&self, f: F)
@@ -352,6 +362,7 @@ fn capacity_is_rounded_up_to_whole_sectors(#[case] file_len: usize, #[case] expe
             path: Box::from(path.as_path()),
             format: ImageFormat::Raw,
             readonly: true,
+            direct: false,
             api: WorkerApi::default(),
         },
         "test",
@@ -523,6 +534,7 @@ fn io_uring_request_changed_in_flight(
         path: Box::from(path.as_path()),
         format: ImageFormat::Raw,
         readonly: true,
+        direct: false,
         api: WorkerApi::IoUring,
     };
     let mut block = Block::new(spec, "blk").unwrap();
@@ -1119,6 +1131,7 @@ fn io_uring_qcow2_contiguous_multi_cluster_submits_sqe() {
             path: Box::from(path.as_path()),
             format: ImageFormat::Qcow2,
             readonly: false,
+            direct: false,
             api: WorkerApi::IoUring,
         },
         "blk",
@@ -1203,4 +1216,99 @@ fn io_uring_qcow2_contiguous_multi_cluster_submits_sqe() {
     ram.read(BUF_ADDR + 0x2000, &mut p1).unwrap();
     assert!(p0.iter().all(|&b| b == 0x22));
     assert!(p1.iter().all(|&b| b == 0x33));
+}
+
+#[rstest]
+#[case::raw_mio(ImageFormat::Raw, WorkerApi::Mio)]
+#[case::qcow2_mio(ImageFormat::Qcow2, WorkerApi::Mio)]
+#[cfg_attr(
+    target_os = "linux",
+    case::raw_io_uring(ImageFormat::Raw, WorkerApi::IoUring)
+)]
+#[cfg_attr(
+    target_os = "linux",
+    case::qcow2_io_uring(ImageFormat::Qcow2, WorkerApi::IoUring)
+)]
+fn worker_direct_io_aligned_and_unaligned(#[case] format: ImageFormat, #[case] api: WorkerApi) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("direct_disk.img");
+    let total_size = 32 * 1024;
+    match format {
+        ImageFormat::Raw => {
+            File::create(&path)
+                .unwrap()
+                .write_all(&vec![0u8; total_size])
+                .unwrap();
+        }
+        ImageFormat::Qcow2 => create_empty_qcow2(&path, 12, total_size as u64),
+    }
+
+    let worker = match BlkWorker::try_spawn(&path, format, false, true, api) {
+        Ok(w) => w,
+        Err(VirtioError::Blk { source, .. })
+            if matches!(
+                *source,
+                BlkError::AccessFile { ref error, .. }
+                    if error.kind() == ErrorKind::InvalidInput
+            ) =>
+        {
+            // Older kernels disallow O_DIRECT on tmpfs.
+            return;
+        }
+        Err(e) => panic!("unexpected direct spawn error: {e:?}"),
+    };
+
+    let mut truth = vec![0u8; total_size];
+    worker.run(|s| {
+        // Page-aligned multi-cluster write and read (exercises zero-copy O_DIRECT path).
+        let aligned_data: Vec<u8> = (0..8192).map(|i| ((i * 5 + 1) & 0xff) as u8).collect();
+        let (status, _) = s.write(0, &aligned_data);
+        assert_eq!(status, Status::OK);
+        truth[..8192].copy_from_slice(&aligned_data);
+
+        let (status, written, buf) = s.read(0, 8192);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 8192 + 1);
+        assert_eq!(buf, aligned_data);
+
+        // Unaligned scatter-gather segments (64B gap in read_sg/write_sg makes segments non-page-aligned
+        // and sub-sector lengths exercise the O_DIRECT bounce path).
+        let sg_data: Vec<u8> = (0..8192).map(|i| ((i * 9 + 3) & 0xff) as u8).collect();
+        let (status, _) = s.write_sg(
+            16,
+            &[&sg_data[..128], &sg_data[128..4096], &sg_data[4096..]],
+        );
+        assert_eq!(status, Status::OK);
+        truth[8192..16384].copy_from_slice(&sg_data);
+
+        let (status, written, buf) = s.read_sg(0, &[256, 3840, 4096, 1024, 7168]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 16384 + 1);
+        assert_eq!(buf, &truth[..16384]);
+
+        let (status, _) = s.flush();
+        assert_eq!(status, Status::OK);
+    });
+    worker.shutdown();
+
+    if format == ImageFormat::Qcow2
+        && Command::new("qemu-img")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        let check = Command::new("qemu-img")
+            .args(["check", "--output=json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let check_out = String::from_utf8_lossy(&check.stdout);
+        assert!(check.status.success(), "{check_out}");
+        assert!(
+            check_out.contains("\"check-errors\": 0")
+                && !check_out.contains("\"corruptions\"")
+                && !check_out.contains("\"leaks\""),
+            "unexpected qemu-img check output: {check_out}"
+        );
+    }
 }

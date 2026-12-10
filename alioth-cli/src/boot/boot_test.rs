@@ -168,12 +168,14 @@ fn test_parse_args() {
                 path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
                 format: ImageFormat::Raw,
                 readonly: false,
+                direct: false,
                 api: WorkerApi::Mio,
             }),
             BlkSpec::File(BlkFileSpec {
                 path: Path::new("cloudinit.img").into(),
                 format: ImageFormat::Raw,
                 readonly: true,
+                direct: false,
                 api: WorkerApi::Mio,
             }),
         ],
@@ -364,6 +366,7 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
         path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
         format: ImageFormat::Raw,
         readonly: false,
+        direct: false,
         api: WorkerApi::Mio
     })
 )]
@@ -373,6 +376,7 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
         path: Path::new("ubuntu-25.04-server-cloudimg.qcow2").into(),
         format: ImageFormat::Qcow2,
         readonly: false,
+        direct: false,
         api: WorkerApi::Mio
     })
 )]
@@ -382,6 +386,7 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
         path: Path::new("cloudinit.img").into(),
         format: ImageFormat::Raw,
         readonly: true,
+        direct: false,
         api: WorkerApi::Mio
     })
 )]
@@ -391,6 +396,7 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
         path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
         format: ImageFormat::Raw,
         readonly: false,
+        direct: false,
         api: WorkerApi::Mio
     })
 )]
@@ -400,15 +406,17 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
         path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
         format: ImageFormat::Raw,
         readonly: false,
+        direct: false,
         api: WorkerApi::IoUring
     })
 ))]
 #[cfg_attr(target_os = "linux", case(
-    "path=disk.qcow2,format=qcow2,readonly=true,api=io_uring",
+    "path=disk.qcow2,format=qcow2,readonly=true,direct=true,api=io_uring",
     BlkSpec::File(BlkFileSpec {
         path: Path::new("disk.qcow2").into(),
         format: ImageFormat::Qcow2,
         readonly: true,
+        direct: true,
         api: WorkerApi::IoUring
     })
 ))]
