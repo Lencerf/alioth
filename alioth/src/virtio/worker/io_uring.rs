@@ -14,9 +14,10 @@
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::Arc;
+use std::sync::atomic::{self, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use std::{io, iter};
+use std::{hint, io, iter};
 
 use io_uring::cqueue::Entry as Cqe;
 use io_uring::squeue::Entry as Sqe;
@@ -29,6 +30,13 @@ use crate::virtio::dev::{
 };
 use crate::virtio::queue::{DescChain, Queue, Status, VirtQueue};
 use crate::virtio::{IrqSender, Result};
+
+/// Maximum adaptive busy-polling window before sleeping in `io_uring_enter`.
+const POLL_MAX_NS: u64 = 128_000;
+/// Shorter polling cap when many requests are already in flight so the worker
+/// does not starve host I/O or crypto threads on large sequential workloads.
+const POLL_HIGH_QD_NS: u64 = 25_000;
+const POLL_INIT_NS: u64 = 8_000;
 
 #[derive(Debug)]
 pub enum BufferAction {
@@ -207,23 +215,54 @@ where
             .map(|()| 0)
     }
 
+    fn has_ready_work<D>(
+        &mut self,
+        context: &Context<D, S>,
+        broke: &[bool],
+        needs_submit: &mut [bool],
+    ) -> bool
+    where
+        D: VirtioIoUring,
+    {
+        let mut ready = !self.ring.completion().is_empty()
+            || self.ring.submission().taskrun()
+            || context.has_wake_event();
+        for (i, q) in self.queues.iter().enumerate() {
+            if !broke[i]
+                && let Some(queue) = q
+                && queue.desc_avail()
+            {
+                needs_submit[i] = true;
+                ready = true;
+            }
+        }
+        ready
+    }
+
     fn run<D>(&mut self, context: &mut Context<D, S>) -> Result<()>
     where
         D: VirtioIoUring,
     {
+        let adaptive_poll = context.dev.adaptive_poll();
         let n_queues = self.queues.len();
         let mut pending_irq_delta = vec![0u16; n_queues];
         let mut needs_submit = vec![false; n_queues];
+        let mut broke = vec![false; n_queues];
+        let mut poll_ns: u64 = 0;
+        let mut notifications_disabled = false;
+
+        // Submit initial poll notifiers and wait for the first event.
+        self.ring.submit_and_wait(1)?;
 
         loop {
-            self.ring.submit_and_wait(1)?;
-
-            let mut wake_pending = false;
+            let mut did_cqe = false;
+            let mut wake_pending = context.has_wake_event();
             let mut synced_ram = false;
 
             {
                 let mut cq = self.ring.completion();
                 for entry in &mut cq {
+                    did_cqe = true;
                     let token = entry.user_data();
                     if token == TOKEN_WARKER {
                         wake_pending = true;
@@ -246,6 +285,7 @@ where
                                 pending_irq_delta[qi] = pending_irq_delta[qi].saturating_add(delta);
                             }
                             needs_submit[qi] = true;
+                            broke[qi] = false;
                         } else {
                             log::error!("{}: invalid queue index {q_index}", context.dev.name());
                         }
@@ -253,6 +293,7 @@ where
                         let index = token as u16;
                         if let Some(slot) = needs_submit.get_mut(index as usize) {
                             *slot = true;
+                            broke[index as usize] = false;
                         }
                     } else {
                         unreachable!()
@@ -277,15 +318,26 @@ where
                 }
             }
 
-            for (q_index, submit) in needs_submit.iter_mut().enumerate() {
-                if *submit {
-                    *submit = false;
+            let mut submitted_any = false;
+            for q_index in 0..n_queues {
+                if needs_submit[q_index] {
+                    needs_submit[q_index] = false;
                     if !synced_ram {
                         context.sync_ram(self)?;
                         synced_ram = true;
                     }
-                    self.submit_buffers(&mut context.dev, q_index as u16)?;
+                    let (progressed, did_break) = self.submit_buffers_inner(
+                        &mut context.dev,
+                        q_index as u16,
+                        notifications_disabled,
+                    )?;
+                    submitted_any |= progressed;
+                    broke[q_index] = did_break;
                 }
+            }
+
+            if adaptive_poll && !self.ring.submission().is_empty() {
+                self.ring.submit()?;
             }
 
             for (q_index, delta) in pending_irq_delta.iter_mut().enumerate() {
@@ -296,6 +348,91 @@ where
                     *delta = 0;
                 }
             }
+
+            if adaptive_poll {
+                let in_flight: u16 = self.submit_counts.iter().copied().sum();
+                let poll_cap = if in_flight > 4 {
+                    POLL_HIGH_QD_NS
+                } else {
+                    POLL_MAX_NS
+                };
+                if did_cqe || submitted_any {
+                    poll_ns = if poll_ns == 0 {
+                        POLL_INIT_NS.min(poll_cap)
+                    } else {
+                        (poll_ns * 2).min(poll_cap)
+                    };
+                    if !notifications_disabled {
+                        for q in self.queues.iter().flatten() {
+                            q.enable_notification(false);
+                        }
+                        notifications_disabled = true;
+                    }
+                    if self.has_ready_work(context, &broke, &mut needs_submit) {
+                        if self.ring.submission().taskrun() {
+                            self.ring.submit()?;
+                        }
+                        continue;
+                    }
+                }
+
+                let cur_poll_ns = poll_ns.min(poll_cap);
+                if cur_poll_ns > 0 {
+                    let deadline = Instant::now() + Duration::from_nanos(cur_poll_ns);
+                    let mut found = false;
+                    let mut spins = 0u32;
+                    loop {
+                        if self.has_ready_work(context, &broke, &mut needs_submit) {
+                            found = true;
+                            break;
+                        }
+                        spins = spins.wrapping_add(1);
+                        if spins & 0x1f == 0 && Instant::now() >= deadline {
+                            break;
+                        }
+                        hint::spin_loop();
+                    }
+                    if found {
+                        if self.ring.submission().taskrun() {
+                            self.ring.submit()?;
+                        }
+                        continue;
+                    }
+                }
+
+                let prev_poll_ns = cur_poll_ns;
+                poll_ns = 0;
+
+                if notifications_disabled {
+                    for q in self.queues.iter().flatten() {
+                        q.enable_notification(true);
+                    }
+                    atomic::fence(Ordering::SeqCst);
+                    notifications_disabled = false;
+                    if self.has_ready_work(context, &broke, &mut needs_submit) {
+                        if self.ring.submission().taskrun() {
+                            self.ring.submit()?;
+                        }
+                        poll_ns = prev_poll_ns.max(POLL_INIT_NS).min(poll_cap);
+                        continue;
+                    }
+                }
+
+                let sleep_start = Instant::now();
+                self.ring.submit_and_wait(1)?;
+                let waited_ns = sleep_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                if prev_poll_ns > 0 && waited_ns <= poll_cap {
+                    // Event arrived shortly after our poll window expired (e.g. NVMe
+                    // completion latency); adapt poll_ns upward to catch the next one.
+                    poll_ns = prev_poll_ns
+                        .saturating_add(waited_ns)
+                        .saturating_add(16_000)
+                        .min(poll_cap);
+                }
+                continue;
+            }
+
+            self.ring.submit_and_wait(1)?;
         }
     }
 
@@ -375,16 +512,32 @@ where
     where
         D: VirtioIoUring,
     {
+        let _ = self.submit_buffers_inner(dev, q_index, false)?;
+        Ok(())
+    }
+
+    fn submit_buffers_inner<D>(
+        &mut self,
+        dev: &mut D,
+        q_index: u16,
+        polled: bool,
+    ) -> Result<(bool, bool)>
+    where
+        D: VirtioIoUring,
+    {
         let Some(Some(q)) = self.queues.get_mut(q_index as usize) else {
             log::error!("{}: invalid queue index {q_index}", dev.name());
-            return Ok(());
+            return Ok((false, false));
         };
         let submit_count = self.submit_counts.get_mut(q_index as usize).unwrap();
         let mut sq = self.ring.submission();
+        let mut progressed = false;
+        let mut did_break = false;
 
-        q.handle_desc(q_index, self.irq_sender, |chain| {
+        let handle = |chain: &mut DescChain| {
             if *submit_count >= QUEUE_RESERVE_SIZE && self.shared_count == 0 {
                 log::debug!("{}: queue-{q_index}: no more free entries", dev.name());
+                did_break = true;
                 return Ok(Status::Break);
             };
             match dev.handle_desc(q_index, chain)? {
@@ -393,18 +546,33 @@ where
                     let sqe = sqe.user_data(buffer_key | TOKEN_DESCRIPTOR);
                     if unsafe { sq.push(&sqe) }.is_err() {
                         log::error!("{}: queue-{q_index}: unexpected full queue", dev.name());
+                        did_break = true;
                         return Ok(Status::Break);
                     }
                     *submit_count += 1;
                     if *submit_count > QUEUE_RESERVE_SIZE {
                         self.shared_count -= 1;
                     }
+                    progressed = true;
                     Ok(Status::Deferred)
                 }
-                BufferAction::Written(len) => Ok(Status::Done { len }),
-                BufferAction::Break => Ok(Status::Break),
+                BufferAction::Written(len) => {
+                    progressed = true;
+                    Ok(Status::Done { len })
+                }
+                BufferAction::Break => {
+                    did_break = true;
+                    Ok(Status::Break)
+                }
             }
-        })
+        };
+
+        if polled {
+            q.handle_desc_polled(q_index, self.irq_sender, handle)?;
+        } else {
+            q.handle_desc(q_index, self.irq_sender, handle)?;
+        }
+        Ok((progressed, did_break))
     }
 }
 
