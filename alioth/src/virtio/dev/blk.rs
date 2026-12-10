@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io::{self, IoSlice, IoSliceMut, Read};
 #[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -28,7 +28,7 @@ use io_uring::opcode;
 #[cfg(target_os = "linux")]
 use io_uring::squeue::Entry as Sqe;
 #[cfg(target_os = "linux")]
-use io_uring::types::{Fd, FsyncFlags};
+use io_uring::types::{Fd, Fixed, FsyncFlags};
 #[cfg(target_os = "linux")]
 use libc::iovec;
 use mio::Registry;
@@ -289,38 +289,76 @@ fn inspect_iov_ref(bufs: &[IoSlice<'_>]) -> Option<IovInfo> {
 }
 
 #[cfg(target_os = "linux")]
-fn build_read_sqe(fd: Fd, data: &mut [IoSliceMut<'_>], info: IovInfo, offset: u64) -> Sqe {
+#[derive(Debug, Clone, Copy)]
+enum UringFd {
+    Raw(Fd),
+    Fixed(Fixed),
+}
+
+#[cfg(target_os = "linux")]
+fn build_read_sqe(fd: UringFd, data: &mut [IoSliceMut<'_>], info: IovInfo, offset: u64) -> Sqe {
     if info.contiguous
         && let Ok(len) = u32::try_from(info.total_len)
     {
-        opcode::Read::new(fd, data[0].as_mut_ptr(), len)
-            .offset(offset)
-            .build()
+        let ptr = data[0].as_mut_ptr();
+        match fd {
+            UringFd::Raw(fd) => opcode::Read::new(fd, ptr, len).offset(offset).build(),
+            UringFd::Fixed(fd) => opcode::Read::new(fd, ptr, len).offset(offset).build(),
+        }
     } else {
-        opcode::Readv::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
-            .offset(offset)
-            .build()
+        match fd {
+            UringFd::Raw(fd) => {
+                opcode::Readv::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
+                    .offset(offset)
+                    .build()
+            }
+            UringFd::Fixed(fd) => {
+                opcode::Readv::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
+                    .offset(offset)
+                    .build()
+            }
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn build_write_sqe(fd: Fd, data: &[IoSlice<'_>], info: IovInfo, offset: u64) -> Sqe {
+fn build_write_sqe(fd: UringFd, data: &[IoSlice<'_>], info: IovInfo, offset: u64) -> Sqe {
     if info.contiguous
         && let Ok(len) = u32::try_from(info.total_len)
     {
-        opcode::Write::new(fd, data[0].as_ptr(), len)
-            .offset(offset)
-            .build()
+        let ptr = data[0].as_ptr();
+        match fd {
+            UringFd::Raw(fd) => opcode::Write::new(fd, ptr, len).offset(offset).build(),
+            UringFd::Fixed(fd) => opcode::Write::new(fd, ptr, len).offset(offset).build(),
+        }
     } else {
-        opcode::Writev::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
-            .offset(offset)
-            .build()
+        match fd {
+            UringFd::Raw(fd) => {
+                opcode::Writev::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
+                    .offset(offset)
+                    .build()
+            }
+            UringFd::Fixed(fd) => {
+                opcode::Writev::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
+                    .offset(offset)
+                    .build()
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_fsync_sqe(fd: UringFd) -> Sqe {
+    match fd {
+        UringFd::Raw(fd) => opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build(),
+        UringFd::Fixed(fd) => opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build(),
     }
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct UringState {
+    fixed_fd: Option<u32>,
     qcow2_in_flight: HashMap<u16, Qcow2InFlight>,
 }
 
@@ -328,6 +366,7 @@ struct UringState {
 impl UringState {
     fn new() -> Self {
         Self {
+            fixed_fd: None,
             qcow2_in_flight: HashMap::new(),
         }
     }
@@ -393,6 +432,20 @@ impl Block {
             #[cfg(target_os = "linux")]
             uring: UringState::new(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn uring_fd(&self) -> UringFd {
+        if let Some(idx) = self.uring.fixed_fd {
+            UringFd::Fixed(Fixed(idx))
+        } else {
+            let raw = match &self.disk {
+                BlkBackend::Raw(file) => file.as_raw_fd(),
+                BlkBackend::Qcow2(img) => img.file().as_raw_fd(),
+            };
+            UringFd::Raw(Fd(raw))
+        }
     }
 
     /// Returns the offset of the data of `request` in the disk image, or
@@ -713,15 +766,21 @@ impl VirtioMio for Block {
 
 #[cfg(target_os = "linux")]
 impl VirtioIoUring for Block {
-    fn activate<Q, S>(&mut self, _feature: u128, _ring: &mut ActiveIoUring<'_, Q, S>) -> Result<()>
+    fn activate<Q, S>(&mut self, _feature: u128, ring: &mut ActiveIoUring<'_, Q, S>) -> Result<()>
     where
         S: IrqSender,
         Q: VirtQueue,
     {
+        let fd = match &self.disk {
+            BlkBackend::Raw(file) => file.as_fd(),
+            BlkBackend::Qcow2(img) => img.file().as_fd(),
+        };
+        self.uring.fixed_fd = ring.register_file(fd);
         Ok(())
     }
 
     fn reset(&mut self) {
+        self.uring.fixed_fd = None;
         self.uring.qcow2_in_flight.clear();
         if let BlkBackend::Qcow2(img) = &mut self.disk
             && let Err(e) = img.flush_metadata()
@@ -732,6 +791,7 @@ impl VirtioIoUring for Block {
 
     fn handle_desc(&mut self, _q_index: u16, chain: &mut DescChain) -> Result<BufferAction> {
         let chain_id = chain.id();
+        let fd = self.uring_fd();
         let req = Block::handle_desc(self, chain)?;
         match (&mut self.disk, req) {
             (_, BlkRequest::Done { written }) => Ok(BufferAction::Written(written)),
@@ -745,7 +805,6 @@ impl VirtioIoUring for Block {
                 },
             ) => {
                 if info.is_aligned(offset, file.dio_align()) {
-                    let fd = Fd(file.as_raw_fd());
                     Ok(BufferAction::Sqe(build_read_sqe(fd, data, info, offset)))
                 } else {
                     match blk::read_exact_zero_tail_vectored(file, data, offset, 0) {
@@ -771,7 +830,6 @@ impl VirtioIoUring for Block {
                 },
             ) => {
                 if info.is_aligned(offset, file.dio_align()) {
-                    let fd = Fd(file.as_raw_fd());
                     Ok(BufferAction::Sqe(build_write_sqe(fd, data, info, offset)))
                 } else {
                     match blk::write_all_vectored_at(file, data, offset, 0) {
@@ -784,10 +842,8 @@ impl VirtioIoUring for Block {
                     Ok(BufferAction::Written(1))
                 }
             }
-            (BlkBackend::Raw(file), BlkRequest::Flush { .. }) => {
-                let fd = Fd(file.as_raw_fd());
-                let flush = opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build();
-                Ok(BufferAction::Sqe(flush))
+            (BlkBackend::Raw(_), BlkRequest::Flush { .. }) => {
+                Ok(BufferAction::Sqe(build_fsync_sqe(fd)))
             }
             (
                 BlkBackend::Qcow2(img),
@@ -799,7 +855,6 @@ impl VirtioIoUring for Block {
                 },
             ) => match img.map_contiguous_extent(offset, info.total_len, false) {
                 Ok(Some(host_offset)) if info.is_aligned(host_offset, img.dio_align()) => {
-                    let fd = Fd(img.file().as_raw_fd());
                     self.uring
                         .qcow2_in_flight
                         .insert(chain_id, Qcow2InFlight::Read { host_offset });
@@ -844,7 +899,6 @@ impl VirtioIoUring for Block {
                 },
             ) => match img.map_contiguous_extent(offset, info.total_len, true) {
                 Ok(Some(host_offset)) if info.is_aligned(host_offset, img.dio_align()) => {
-                    let fd = Fd(img.file().as_raw_fd());
                     self.uring
                         .qcow2_in_flight
                         .insert(chain_id, Qcow2InFlight::Write { host_offset });
@@ -885,12 +939,10 @@ impl VirtioIoUring for Block {
                     *status = Status::IOERR.into();
                     return Ok(BufferAction::Written(1));
                 }
-                let fd = Fd(img.file().as_raw_fd());
-                let flush = opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build();
                 self.uring
                     .qcow2_in_flight
                     .insert(chain_id, Qcow2InFlight::Flush);
-                Ok(BufferAction::Sqe(flush))
+                Ok(BufferAction::Sqe(build_fsync_sqe(fd)))
             }
         }
     }
