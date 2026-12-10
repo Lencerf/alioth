@@ -641,12 +641,27 @@ fn collect_iovecs_mut(
     let mut collected = 0;
     let mut idx = cursor.idx;
     let mut off = cursor.off;
-    while collected < max_len && idx < bufs.len() && count < MAX_IOV {
+    while collected < max_len && idx < bufs.len() {
         let slice = &mut bufs[idx][off..];
         let take = (max_len - collected).min(slice.len());
         if take > 0 {
+            let ptr = slice.as_mut_ptr();
+            if count > 0 {
+                // SAFETY: `iovs[count - 1]` was initialized in a previous iteration.
+                let prev = unsafe { iovs[count - 1].assume_init_mut() };
+                if (prev.iov_base as usize).checked_add(prev.iov_len) == Some(ptr as usize) {
+                    prev.iov_len += take;
+                    collected += take;
+                    idx += 1;
+                    off = 0;
+                    continue;
+                }
+            }
+            if count == MAX_IOV {
+                break;
+            }
             iovs[count].write(iovec {
-                iov_base: slice.as_mut_ptr().cast(),
+                iov_base: ptr.cast(),
                 iov_len: take,
             });
             count += 1;
@@ -668,12 +683,27 @@ fn collect_iovecs_ref(
     let mut collected = 0;
     let mut idx = cursor.idx;
     let mut off = cursor.off;
-    while collected < max_len && idx < bufs.len() && count < MAX_IOV {
+    while collected < max_len && idx < bufs.len() {
         let slice = &bufs[idx][off..];
         let take = (max_len - collected).min(slice.len());
         if take > 0 {
+            let ptr = slice.as_ptr();
+            if count > 0 {
+                // SAFETY: `iovs[count - 1]` was initialized in a previous iteration.
+                let prev = unsafe { iovs[count - 1].assume_init_mut() };
+                if (prev.iov_base as usize).checked_add(prev.iov_len) == Some(ptr as usize) {
+                    prev.iov_len += take;
+                    collected += take;
+                    idx += 1;
+                    off = 0;
+                    continue;
+                }
+            }
+            if count == MAX_IOV {
+                break;
+            }
             iovs[count].write(iovec {
-                iov_base: slice.as_ptr().cast_mut().cast(),
+                iov_base: ptr.cast_mut().cast(),
                 iov_len: take,
             });
             count += 1;
@@ -683,6 +713,30 @@ fn collect_iovecs_ref(
         off = 0;
     }
     (count, collected)
+}
+
+fn pread_iov_once(file: &File, iov: &iovec, offset: u64) -> io::Result<usize> {
+    let off = off_t::try_from(offset).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `file` is a valid open descriptor and `iov` points to caller-owned
+    // mutable memory valid for the duration of the syscall.
+    let ret = unsafe { libc::pread(file.as_raw_fd(), iov.iov_base, iov.iov_len, off) };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+fn pwrite_iov_once(file: &File, iov: &iovec, offset: u64) -> io::Result<usize> {
+    let off = off_t::try_from(offset).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `file` is a valid open descriptor and `iov` points to caller-owned
+    // readable memory valid for the duration of the syscall.
+    let ret = unsafe { libc::pwrite(file.as_raw_fd(), iov.iov_base, iov.iov_len, off) };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret as usize)
+    }
 }
 
 fn preadv_once(file: &File, iovs: &[MaybeUninit<iovec>], offset: u64) -> io::Result<usize> {
@@ -764,13 +818,13 @@ pub(crate) fn preadv_zero_eof_cursor(
     let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
     while len > 0 {
         cursor.skip_empty_mut(bufs);
-        let (count, collected) = collect_iovecs_mut(bufs, *cursor, len, &mut iovs);
+        let (count, _) = collect_iovecs_mut(bufs, *cursor, len, &mut iovs);
         if count == 0 {
             break;
         }
         let res = if count == 1 {
-            let slice = &mut bufs[cursor.idx][cursor.off..cursor.off + collected];
-            file.read_at(slice, offset)
+            // SAFETY: `count == 1` guarantees `iovs[0]` was initialized.
+            pread_iov_once(file, unsafe { iovs[0].assume_init_ref() }, offset)
         } else {
             preadv_once(file, &iovs[..count], offset)
         };
@@ -841,13 +895,13 @@ pub(crate) fn pwritev_all_cursor(
     let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
     while len > 0 {
         cursor.skip_empty_read(bufs);
-        let (count, collected) = collect_iovecs_ref(bufs, *cursor, len, &mut iovs);
+        let (count, _) = collect_iovecs_ref(bufs, *cursor, len, &mut iovs);
         if count == 0 {
             break;
         }
         let res = if count == 1 {
-            let slice = &bufs[cursor.idx][cursor.off..cursor.off + collected];
-            file.write_at(slice, offset)
+            // SAFETY: `count == 1` guarantees `iovs[0]` was initialized.
+            pwrite_iov_once(file, unsafe { iovs[0].assume_init_ref() }, offset)
         } else {
             pwritev_once(file, &iovs[..count], offset)
         };
@@ -941,13 +995,13 @@ pub(crate) fn read_exact_zero_tail_vectored(
     let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
     while remaining > 0 {
         cursor.skip_empty_mut(bufs);
-        let (count, collected) = collect_iovecs_mut(bufs, cursor, remaining, &mut iovs);
+        let (count, _) = collect_iovecs_mut(bufs, cursor, remaining, &mut iovs);
         if count == 0 {
             break;
         }
         let res = if count == 1 {
-            let slice = &mut bufs[cursor.idx][cursor.off..cursor.off + collected];
-            file.read_at(slice, cur_offset)
+            // SAFETY: `count == 1` guarantees `iovs[0]` was initialized.
+            pread_iov_once(file, unsafe { iovs[0].assume_init_ref() }, cur_offset)
         } else {
             preadv_once(file, &iovs[..count], cur_offset)
         };

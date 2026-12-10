@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, IoSlice, IoSliceMut, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
@@ -1311,4 +1311,27 @@ fn worker_direct_io_aligned_and_unaligned(#[case] format: ImageFormat, #[case] a
             "unexpected qemu-img check output: {check_out}"
         );
     }
+}
+
+#[test]
+fn vectored_contiguous_iov_coalescing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("contig.raw");
+    let expected: Vec<u8> = (0..8192).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+    fs::write(&path, vec![0u8; expected.len()]).unwrap();
+
+    let locked = blk::open_locked(&path, false, false).unwrap();
+    let (w0, w1) = expected.split_at(4096);
+    blk::write_all_vectored_at(&locked, &[IoSlice::new(w0), IoSlice::new(w1)], 0, 0).unwrap();
+
+    let mut actual = vec![0u8; expected.len()];
+    let (r0, r1) = actual.split_at_mut(4096);
+    blk::read_exact_zero_tail_vectored(
+        &locked,
+        &mut [IoSliceMut::new(r0), IoSliceMut::new(r1)],
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
 }
