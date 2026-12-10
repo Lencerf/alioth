@@ -337,19 +337,6 @@ impl Qcow2 {
         &self.inner.file
     }
 
-    pub fn map_single_cluster(
-        &mut self,
-        guest_offset: u64,
-        len: usize,
-        write: bool,
-    ) -> io::Result<Option<u64>> {
-        let in_cluster = guest_offset & self.inner.cluster_mask;
-        if in_cluster.saturating_add(len as u64) > self.inner.cluster_size {
-            return Ok(None);
-        }
-        self.map_contiguous_extent(guest_offset, len, write)
-    }
-
     /// Translates a guest I/O range `[guest_offset, guest_offset + len)` to a
     /// direct host file offset if every cluster in the range is a standard
     /// allocated cluster (with `rc1 == 1` when `write` is true) and all

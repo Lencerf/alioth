@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::io::{self, IoSlice, IoSliceMut, Read};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -27,7 +26,11 @@ use io_uring::cqueue::Entry as Cqe;
 #[cfg(target_os = "linux")]
 use io_uring::opcode;
 #[cfg(target_os = "linux")]
+use io_uring::squeue::Entry as Sqe;
+#[cfg(target_os = "linux")]
 use io_uring::types::{Fd, FsyncFlags};
+#[cfg(target_os = "linux")]
+use libc::iovec;
 use mio::Registry;
 use mio::event::Event;
 use serde::Deserialize;
@@ -39,13 +42,20 @@ use crate::blk::qcow2::Qcow2;
 use crate::blk::{self, ImageFormat, LockedFile, SECTOR_SIZE};
 use crate::sync::notifier::Notifier;
 use crate::virtio::dev::{DevSpec, Virtio, WorkerParam};
-use crate::virtio::queue::{DescChain, Status as QStatus, VirtQueue};
+use crate::virtio::queue::{DescChain, QUEUE_SIZE_MAX, Status as QStatus, VirtQueue};
 use crate::virtio::worker::WorkerApi;
 #[cfg(target_os = "linux")]
 use crate::virtio::worker::io_uring::{ActiveIoUring, BufferAction, IoUring, VirtioIoUring};
 use crate::virtio::worker::mio::{ActiveMio, Mio, VirtioMio};
-use crate::virtio::{DeviceId, FEATURE_BUILT_IN, IrqSender, Result, error};
+use crate::virtio::{DeviceId, FEATURE_BUILT_IN, IrqSender, Result, VirtioFeature, error};
 use crate::{bitflags, consts, impl_mmio_for_zerocopy};
+
+/// Maximum number of scatter-gather data segments in a single request.
+///
+/// A virtio-blk descriptor chain also carries 1 header descriptor and 1 status
+/// descriptor, so a non-indirect chain in a queue of size `QUEUE_SIZE_MAX`
+/// supports up to `QUEUE_SIZE_MAX - 2` data segments.
+pub const SEG_MAX: u32 = QUEUE_SIZE_MAX as u32 - 2;
 
 consts! {
     pub struct RequestType(u32) {
@@ -177,17 +187,17 @@ impl BlkBackend {
         }
     }
 
-    fn read_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    fn read_vectored_at(&mut self, bufs: &mut [IoSliceMut<'_>], offset: u64) -> io::Result<()> {
         match self {
-            BlkBackend::Raw(file) => blk::read_exact_zero_tail(file, buf, offset, 0),
-            BlkBackend::Qcow2(img) => img.read_at(buf, offset),
+            BlkBackend::Raw(file) => blk::read_exact_zero_tail_vectored(file, bufs, offset, 0),
+            BlkBackend::Qcow2(img) => img.read_vectored_at(bufs, offset),
         }
     }
 
-    fn write_at(&mut self, buf: &[u8], offset: u64) -> io::Result<()> {
+    fn write_vectored_at(&mut self, bufs: &[IoSlice<'_>], offset: u64) -> io::Result<()> {
         match self {
-            BlkBackend::Raw(file) => file.write_all_at(buf, offset),
-            BlkBackend::Qcow2(img) => img.write_at(buf, offset),
+            BlkBackend::Raw(file) => blk::write_all_vectored_at(file, bufs, offset, 0),
+            BlkBackend::Qcow2(img) => img.write_vectored_at(bufs, offset),
         }
     }
 
@@ -205,6 +215,32 @@ enum Qcow2InFlight {
     Read { host_offset: u64 },
     Write { host_offset: u64 },
     Flush,
+}
+
+#[cfg(target_os = "linux")]
+fn build_read_sqe(fd: Fd, data: &mut [IoSliceMut<'_>], offset: u64) -> Sqe {
+    if let [single] = data {
+        opcode::Read::new(fd, single.as_mut_ptr(), single.len() as u32)
+            .offset(offset)
+            .build()
+    } else {
+        opcode::Readv::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
+            .offset(offset)
+            .build()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_write_sqe(fd: Fd, data: &[IoSlice<'_>], offset: u64) -> Sqe {
+    if let [single] = data {
+        opcode::Write::new(fd, single.as_ptr(), single.len() as u32)
+            .offset(offset)
+            .build()
+    } else {
+        opcode::Writev::new(fd, data.as_ptr() as *const iovec, data.len() as u32)
+            .offset(offset)
+            .build()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -227,12 +263,15 @@ enum BlkRequest<'d, 'm> {
         written: u32,
     },
     In {
-        data: &'d mut IoSliceMut<'m>,
+        data: &'d mut [IoSliceMut<'m>],
+        total_len: usize,
         offset: u64,
         status: &'d mut u8,
     },
     Out {
-        data: &'d IoSlice<'m>,
+        data: &'d [IoSlice<'m>],
+        #[cfg(target_os = "linux")]
+        total_len: usize,
         offset: u64,
         status: &'d mut u8,
     },
@@ -262,11 +301,12 @@ impl Block {
             // truncating the last bytes. `read_exact_zero_tail` / `Qcow2::read_at`
             // serve the bytes beyond the virtual size as zeroes.
             capacity: len.div_ceil(SECTOR_SIZE as u64),
+            seg_max: SEG_MAX,
             num_queues: 1,
             ..Default::default()
         };
         let config = Arc::new(config);
-        let mut feature = BlockFeature::FLUSH;
+        let mut feature = BlockFeature::FLUSH | BlockFeature::SEG_MAX;
         if spec.readonly {
             feature |= BlockFeature::RO;
         }
@@ -289,6 +329,7 @@ impl Block {
         let sector = request.sector;
         let nb_sectors = (len / SECTOR_SIZE) as u64;
         if len.is_multiple_of(SECTOR_SIZE)
+            && u32::try_from(len.saturating_add(1)).is_ok()
             && sector <= capacity
             && nb_sectors <= capacity - sector
             && let Some(offset) = sector.checked_mul(SECTOR_SIZE as u64)
@@ -319,15 +360,23 @@ impl Block {
         };
         match request.type_ {
             RequestType::IN => {
-                let [data] = data_in else {
+                if data_in.is_empty() || data_in.len() > SEG_MAX as usize {
                     return error::InvalidBuffer.fail();
+                }
+                let Some(total_len) = data_in
+                    .iter()
+                    .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+                else {
+                    *status = Status::IOERR.into();
+                    return Ok(BlkRequest::Done { written: 1 });
                 };
-                let Some(offset) = self.check_range(&request, data.len()) else {
+                let Some(offset) = self.check_range(&request, total_len) else {
                     *status = Status::IOERR.into();
                     return Ok(BlkRequest::Done { written: 1 });
                 };
                 Ok(BlkRequest::In {
-                    data,
+                    data: data_in,
+                    total_len,
                     offset,
                     status,
                 })
@@ -338,15 +387,24 @@ impl Block {
                     *status = Status::IOERR.into();
                     return Ok(BlkRequest::Done { written: 1 });
                 }
-                let [data] = data_out else {
+                if data_out.is_empty() || data_out.len() > SEG_MAX as usize {
                     return error::InvalidBuffer.fail();
+                }
+                let Some(total_len) = data_out
+                    .iter()
+                    .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+                else {
+                    *status = Status::IOERR.into();
+                    return Ok(BlkRequest::Done { written: 1 });
                 };
-                let Some(offset) = self.check_range(&request, data.len()) else {
+                let Some(offset) = self.check_range(&request, total_len) else {
                     *status = Status::IOERR.into();
                     return Ok(BlkRequest::Done { written: 1 });
                 };
                 Ok(BlkRequest::Out {
-                    data,
+                    data: data_out,
+                    #[cfg(target_os = "linux")]
+                    total_len,
                     offset,
                     status,
                 })
@@ -388,7 +446,7 @@ impl Virtio for Block {
     }
 
     fn feature(&self) -> u128 {
-        self.feature.bits() | FEATURE_BUILT_IN
+        self.feature.bits() | FEATURE_BUILT_IN | VirtioFeature::INDIRECT_DESC.bits()
     }
 
     fn spawn_worker<S>(self, param: WorkerParam<S>) -> Result<(JoinHandle<()>, Arc<Notifier>)>
@@ -448,12 +506,13 @@ impl VirtioMio for Block {
                 Ok(BlkRequest::Done { written }) => written,
                 Ok(BlkRequest::In {
                     data,
+                    total_len,
                     offset,
                     status,
-                }) => match self.disk.read_at(data, offset) {
+                }) => match self.disk.read_vectored_at(data, offset) {
                     Ok(_) => {
                         *status = Status::OK.into();
-                        data.len() as u32 + 1
+                        total_len as u32 + 1
                     }
                     Err(e) => {
                         log::error!("{}: read: {e}", self.name);
@@ -465,8 +524,9 @@ impl VirtioMio for Block {
                     data,
                     offset,
                     status,
+                    ..
                 }) => {
-                    match self.disk.write_at(data, offset) {
+                    match self.disk.write_vectored_at(data, offset) {
                         Ok(_) => *status = Status::OK.into(),
                         Err(e) => {
                             log::error!("{}: write: {e}", self.name);
@@ -512,17 +572,11 @@ impl VirtioIoUring for Block {
             (_, BlkRequest::Done { written }) => Ok(BufferAction::Written(written)),
             (BlkBackend::Raw(file), BlkRequest::In { data, offset, .. }) => {
                 let fd = Fd(file.as_raw_fd());
-                let read = opcode::Read::new(fd, data.as_mut_ptr(), data.len() as u32)
-                    .offset(offset)
-                    .build();
-                Ok(BufferAction::Sqe(read))
+                Ok(BufferAction::Sqe(build_read_sqe(fd, data, offset)))
             }
             (BlkBackend::Raw(file), BlkRequest::Out { data, offset, .. }) => {
                 let fd = Fd(file.as_raw_fd());
-                let write = opcode::Write::new(fd, data.as_ptr(), data.len() as u32)
-                    .offset(offset)
-                    .build();
-                Ok(BufferAction::Sqe(write))
+                Ok(BufferAction::Sqe(build_write_sqe(fd, data, offset)))
             }
             (BlkBackend::Raw(file), BlkRequest::Flush { .. }) => {
                 let fd = Fd(file.as_raw_fd());
@@ -533,30 +587,28 @@ impl VirtioIoUring for Block {
                 BlkBackend::Qcow2(img),
                 BlkRequest::In {
                     data,
+                    total_len,
                     offset,
                     status,
                 },
-            ) => match img.map_single_cluster(offset, data.len(), false) {
+            ) => match img.map_contiguous_extent(offset, total_len, false) {
                 Ok(Some(host_offset)) => {
                     let fd = Fd(img.file().as_raw_fd());
-                    let read = opcode::Read::new(fd, data.as_mut_ptr(), data.len() as u32)
-                        .offset(host_offset)
-                        .build();
                     self.uring
                         .qcow2_in_flight
                         .insert(chain_id, Qcow2InFlight::Read { host_offset });
-                    Ok(BufferAction::Sqe(read))
+                    Ok(BufferAction::Sqe(build_read_sqe(fd, data, host_offset)))
                 }
                 Ok(None) => {
                     // Drain any in-flight SQEs before running a synchronous
-                    // multi-cluster/backing/compressed read so ordering is preserved.
+                    // fragmented/backing/compressed read so ordering is preserved.
                     if !self.uring.qcow2_in_flight.is_empty() {
                         return Ok(BufferAction::Break);
                     }
-                    match img.read_at(data, offset) {
+                    match img.read_vectored_at(data, offset) {
                         Ok(()) => {
                             *status = Status::OK.into();
-                            Ok(BufferAction::Written(data.len() as u32 + 1))
+                            Ok(BufferAction::Written(total_len as u32 + 1))
                         }
                         Err(e) => {
                             log::error!("{}: read: {e}", self.name);
@@ -575,26 +627,24 @@ impl VirtioIoUring for Block {
                 BlkBackend::Qcow2(img),
                 BlkRequest::Out {
                     data,
+                    total_len,
                     offset,
                     status,
                 },
-            ) => match img.map_single_cluster(offset, data.len(), true) {
+            ) => match img.map_contiguous_extent(offset, total_len, true) {
                 Ok(Some(host_offset)) => {
                     let fd = Fd(img.file().as_raw_fd());
-                    let write = opcode::Write::new(fd, data.as_ptr(), data.len() as u32)
-                        .offset(host_offset)
-                        .build();
                     self.uring
                         .qcow2_in_flight
                         .insert(chain_id, Qcow2InFlight::Write { host_offset });
-                    Ok(BufferAction::Sqe(write))
+                    Ok(BufferAction::Sqe(build_write_sqe(fd, data, host_offset)))
                 }
                 Ok(None) => {
                     // Drain in-flight SQEs before mutating L1/L2/refcount metadata.
                     if !self.uring.qcow2_in_flight.is_empty() {
                         return Ok(BufferAction::Break);
                     }
-                    match img.write_at(data, offset) {
+                    match img.write_vectored_at(data, offset) {
                         Ok(()) => *status = Status::OK.into(),
                         Err(e) => {
                             log::error!("{}: write: {e}", self.name);
@@ -646,26 +696,21 @@ impl VirtioIoUring for Block {
             };
             return match op {
                 Qcow2InFlight::Read { host_offset } => {
-                    let [data] = data_in else {
-                        return error::InvalidBuffer.fail();
-                    };
                     let Ok(filled) = usize::try_from(result) else {
                         *status = Status::IOERR.into();
                         return Ok(1);
                     };
-                    if filled < data.len()
-                        && let Err(e) = blk::read_at_zero_eof(
-                            img.file(),
-                            &mut data[filled..],
-                            host_offset + filled as u64,
-                        )
+                    let total_len: usize = data_in.iter().map(|s| s.len()).sum();
+                    if filled < total_len
+                        && let Err(e) =
+                            blk::read_at_zero_eof_vectored(img.file(), data_in, host_offset, filled)
                     {
                         log::error!("{}: queue-{q_index} read: {e}", self.name);
                         *status = Status::IOERR.into();
                         return Ok(1);
                     }
                     *status = Status::OK.into();
-                    Ok(data.len() as u32 + 1)
+                    Ok(total_len as u32 + 1)
                 }
                 Qcow2InFlight::Write { host_offset } => {
                     let Ok(written) = usize::try_from(result) else {
@@ -675,13 +720,10 @@ impl VirtioIoUring for Block {
                     let [_, data_out @ ..] = &chain.readable[..] else {
                         return error::InvalidBuffer.fail();
                     };
-                    let [data] = data_out else {
-                        return error::InvalidBuffer.fail();
-                    };
-                    if written < data.len()
-                        && let Err(e) = img
-                            .file()
-                            .write_all_at(&data[written..], host_offset + written as u64)
+                    let total_len: usize = data_out.iter().map(|s| s.len()).sum();
+                    if written < total_len
+                        && let Err(e) =
+                            blk::write_all_vectored_at(img.file(), data_out, host_offset, written)
                     {
                         log::error!("{}: queue-{q_index} write: {e}", self.name);
                         *status = Status::IOERR.into();
@@ -708,6 +750,7 @@ impl VirtioIoUring for Block {
             }
             BlkRequest::In {
                 data,
+                total_len,
                 offset,
                 status,
             } => {
@@ -718,18 +761,37 @@ impl VirtioIoUring for Block {
                     *status = Status::IOERR.into();
                     return Ok(1);
                 };
-                if filled < data.len()
-                    && let Err(e) = blk::read_exact_zero_tail(file, data, offset, filled)
+                if filled < total_len
+                    && let Err(e) = blk::read_exact_zero_tail_vectored(file, data, offset, filled)
                 {
                     log::error!("{}: queue-{q_index} read: {e}", self.name);
                     *status = Status::IOERR.into();
                     return Ok(1);
                 }
                 *status = Status::OK.into();
-                Ok(data.len() as u32 + 1)
+                Ok(total_len as u32 + 1)
             }
-            BlkRequest::Out { status, .. } => {
-                *status = status_code.into();
+            BlkRequest::Out {
+                data,
+                total_len,
+                offset,
+                status,
+            } => {
+                let BlkBackend::Raw(file) = &self.disk else {
+                    unreachable!()
+                };
+                let Ok(written) = usize::try_from(result) else {
+                    *status = Status::IOERR.into();
+                    return Ok(1);
+                };
+                if written < total_len
+                    && let Err(e) = blk::write_all_vectored_at(file, data, offset, written)
+                {
+                    log::error!("{}: queue-{q_index} write: {e}", self.name);
+                    *status = Status::IOERR.into();
+                    return Ok(1);
+                }
+                *status = Status::OK.into();
                 Ok(1)
             }
         }

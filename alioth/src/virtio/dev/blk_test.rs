@@ -22,6 +22,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use flume::Receiver;
+#[cfg(target_os = "linux")]
+use io_uring::IoUring;
 use rstest::rstest;
 use tempfile::TempDir;
 use zerocopy::{FromZeros, IntoBytes};
@@ -31,7 +33,9 @@ use crate::blk::{self, ImageFormat};
 use crate::mem::mapped::{Ram, RamBus};
 use crate::utils::endian::Bu64;
 use crate::virtio::VirtioFeature;
-use crate::virtio::dev::blk::{BlkFileSpec, Block, Request, RequestType, SECTOR_SIZE, Status};
+use crate::virtio::dev::blk::{
+    BlkFileSpec, Block, BlockFeature, Request, RequestType, SECTOR_SIZE, SEG_MAX, Status,
+};
 use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerCtl, WorkerParam};
 use crate::virtio::queue::QueueReg;
 use crate::virtio::queue::split::SplitQueue;
@@ -180,6 +184,74 @@ impl BlkSession<'_> {
         (Status::from(status[0]), used.len)
     }
 
+    fn read_sg(&mut self, sector: u64, seg_lens: &[usize]) -> (Status, u32, Vec<u8>) {
+        let req = Request {
+            type_: RequestType::IN,
+            reserved: 0,
+            sector,
+        };
+        self.ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+        self.ram.write(STATUS_ADDR, &[0xff]).unwrap();
+
+        // Place segments at non-contiguous guest RAM addresses (separated by a 64-byte guard gap).
+        let mut writable = Vec::with_capacity(seg_lens.len() + 1);
+        let mut addr = BUF_ADDR;
+        for &len in seg_lens {
+            self.ram.write(addr, &vec![0x5a; len]).unwrap();
+            writable.push((addr, len as u32));
+            addr += (len as u64).next_multiple_of(64) + 64;
+        }
+        writable.push((STATUS_ADDR, 1));
+
+        let id = self
+            .guest_q
+            .add_desc(&[(REQ_ADDR, size_of::<Request>() as u32)], &writable);
+        assert!(self.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
+        let used = self.guest_q.get_used().unwrap();
+        assert_eq!(used.id, id);
+
+        let mut status = [0u8; 1];
+        self.ram.read(STATUS_ADDR, &mut status).unwrap();
+        let total: usize = seg_lens.iter().sum();
+        let mut out = Vec::with_capacity(total);
+        for &(seg_addr, seg_len) in &writable[..seg_lens.len()] {
+            let mut seg = vec![0u8; seg_len as usize];
+            self.ram.read(seg_addr, &mut seg).unwrap();
+            out.extend_from_slice(&seg);
+        }
+        (Status::from(status[0]), used.len, out)
+    }
+
+    fn write_sg(&mut self, sector: u64, segs: &[&[u8]]) -> (Status, u32) {
+        let req = Request {
+            type_: RequestType::OUT,
+            reserved: 0,
+            sector,
+        };
+        self.ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+        self.ram.write(STATUS_ADDR, &[0xff]).unwrap();
+
+        let mut readable = Vec::with_capacity(segs.len() + 1);
+        readable.push((REQ_ADDR, size_of::<Request>() as u32));
+        let mut addr = BUF_ADDR;
+        for seg in segs {
+            self.ram.write(addr, seg).unwrap();
+            readable.push((addr, seg.len() as u32));
+            addr += (seg.len() as u64).next_multiple_of(64) + 64;
+        }
+
+        let id = self.guest_q.add_desc(&readable, &[(STATUS_ADDR, 1)]);
+        assert!(self.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
+        let used = self.guest_q.get_used().unwrap();
+        assert_eq!(used.id, id);
+
+        let mut status = [0u8; 1];
+        self.ram.read(STATUS_ADDR, &mut status).unwrap();
+        (Status::from(status[0]), used.len)
+    }
+
     fn flush(&mut self) -> (Status, u32) {
         let req = Request {
             type_: RequestType::FLUSH,
@@ -286,6 +358,9 @@ fn capacity_is_rounded_up_to_whole_sectors(#[case] file_len: usize, #[case] expe
     )
     .unwrap();
     assert_eq!(block.config.capacity, expected);
+    assert_eq!(block.config.seg_max, SEG_MAX);
+    assert_ne!(block.feature() & BlockFeature::SEG_MAX.bits(), 0);
+    assert_ne!(block.feature() & VirtioFeature::INDIRECT_DESC.bits(), 0);
 }
 
 #[test]
@@ -473,7 +548,7 @@ fn io_uring_request_changed_in_flight(
         &[(BUF_ADDR, SECTOR_SIZE as u32), (STATUS_ADDR, 1)],
     );
 
-    let mut ring = io_uring::IoUring::new(1).unwrap();
+    let mut ring = IoUring::new(1).unwrap();
     let (irq_tx, irq_rx) = flume::unbounded();
     let irq_sender = FakeIrqSender { q_tx: irq_tx };
     queue
@@ -876,4 +951,256 @@ fn worker_qcow2_qemu_img_end_to_end(#[case] api: WorkerApi) {
         "qemu-img compare failed: {}",
         String::from_utf8_lossy(&cmp.stdout)
     );
+}
+
+#[rstest]
+#[case::mio(WorkerApi::Mio)]
+#[cfg_attr(target_os = "linux", case::io_uring(WorkerApi::IoUring))]
+fn worker_scatter_gather_raw(#[case] api: WorkerApi) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sg_raw.img");
+    let total_size = 64 * 1024;
+    File::create(&path)
+        .unwrap()
+        .write_all(&vec![0u8; total_size])
+        .unwrap();
+
+    let worker = BlkWorker::spawn(&path, false, api);
+    worker.run(|s| {
+        // 16 x 4 KiB scatter-gather write (64 KiB total).
+        let payload: Vec<u8> = (0..total_size)
+            .map(|i| ((i * 13 + 7) & 0xff) as u8)
+            .collect();
+        let w_segs: Vec<&[u8]> = payload.chunks(4096).collect();
+        let (status, written) = s.write_sg(0, &w_segs);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+
+        // Read back using uneven sub-sector segment lengths summing to 64 KiB.
+        let r_lens = [
+            128, 384, 256, 768, 4096, 8192, 1024, 3072, 16384, 15360, 15872,
+        ];
+        assert_eq!(r_lens.iter().sum::<usize>(), total_size);
+        let (status, written, buf) = s.read_sg(0, &r_lens);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, total_size as u32 + 1);
+        assert_eq!(buf, payload);
+    });
+    worker.shutdown();
+
+    // Multi-segment read across an unaligned trailing sector (461 bytes).
+    let short_path = dir.path().join("sg_short.img");
+    let short_data: Vec<u8> = (0..461).map(|i| (i & 0xff) as u8).collect();
+    File::create(&short_path)
+        .unwrap()
+        .write_all(&short_data)
+        .unwrap();
+    let worker = BlkWorker::spawn(&short_path, true, api);
+    worker.run(|s| {
+        let (status, written, buf) = s.read_sg(0, &[200, 200, 112]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, SECTOR_SIZE as u32 + 1);
+        assert_eq!(&buf[..461], &short_data[..]);
+        assert!(buf[461..].iter().all(|&b| b == 0));
+    });
+    worker.shutdown();
+}
+
+#[rstest]
+#[case::mio(WorkerApi::Mio)]
+#[cfg_attr(target_os = "linux", case::io_uring(WorkerApi::IoUring))]
+fn worker_scatter_gather_qcow2(#[case] api: WorkerApi) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("sg.qcow2");
+    // 4 KiB clusters, 64 KiB virtual disk (16 clusters).
+    create_empty_qcow2(&path, 12, 64 * 1024);
+
+    let mut truth = vec![0u8; 64 * 1024];
+    let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, api);
+    worker.run(|s| {
+        // 1. Full-cluster sparse scatter-gather write across 3 clusters (12 KiB) via 6 segments.
+        let data1: Vec<u8> = (0..12 * 1024).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        let segs1: Vec<&[u8]> = data1.chunks(2048).collect();
+        let (status, written) = s.write_sg(8, &segs1); // clusters 1, 2, 3
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+        truth[4096..16 * 1024].copy_from_slice(&data1);
+
+        // 2. Contiguous multi-cluster scatter-gather read (hits Readv SQE on IoUring!).
+        let (status, written, buf) = s.read_sg(8, &[1024, 3072, 4096, 2048, 2048]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, (12 * 1024) as u32 + 1);
+        assert_eq!(buf, data1);
+
+        // 3. Contiguous multi-cluster scatter-gather overwrite (hits Writev SQE on IoUring!).
+        let data2: Vec<u8> = (0..8192).map(|i| ((i ^ 0x55) & 0xff) as u8).collect();
+        let (status, written) =
+            s.write_sg(10, &[&data2[..1536], &data2[1536..5632], &data2[5632..]]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+        truth[10 * 512..10 * 512 + 8192].copy_from_slice(&data2);
+
+        // 4. Create fragmented clusters: allocate cluster 7 before cluster 6.
+        let c7 = vec![0x77u8; 4096];
+        let (status, _) = s.write(7 * 8, &c7);
+        assert_eq!(status, Status::OK);
+        truth[7 * 4096..8 * 4096].copy_from_slice(&c7);
+
+        let c6 = vec![0x66u8; 4096];
+        let (status, _) = s.write(6 * 8, &c6);
+        assert_eq!(status, Status::OK);
+        truth[6 * 4096..7 * 4096].copy_from_slice(&c6);
+
+        // Scatter-gather write & read spanning fragmented clusters 6..=7.
+        let frag_w: Vec<u8> = (0..4096).map(|i| ((i * 11) & 0xff) as u8).collect();
+        let (status, _) = s.write_sg(
+            6 * 8 + 4,
+            &[&frag_w[..1024], &frag_w[1024..2560], &frag_w[2560..]],
+        );
+        assert_eq!(status, Status::OK);
+        truth[6 * 4096 + 2048..7 * 4096 + 2048].copy_from_slice(&frag_w);
+
+        let (status, written, buf) = s.read_sg(6 * 8, &[1024, 2048, 3072, 2048]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 8192 + 1);
+        assert_eq!(buf, &truth[6 * 4096..8 * 4096]);
+
+        // Full scatter-gather read across sparse + contiguous + fragmented clusters.
+        let (status, written, buf) = s.read_sg(0, &[8192, 16384, 8192, 16384, 16384]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 64 * 1024 + 1);
+        assert_eq!(buf, truth);
+
+        let (status, _) = s.flush();
+        assert_eq!(status, Status::OK);
+    });
+    worker.shutdown();
+
+    if Command::new("qemu-img")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let check = Command::new("qemu-img")
+            .args(["check", "--output=json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let check_out = String::from_utf8_lossy(&check.stdout);
+        assert!(check.status.success(), "{check_out}");
+        assert!(
+            check_out.contains("\"check-errors\": 0")
+                && !check_out.contains("\"corruptions\"")
+                && !check_out.contains("\"leaks\""),
+            "unexpected qemu-img check output: {check_out}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn io_uring_qcow2_contiguous_multi_cluster_submits_sqe() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("extent.qcow2");
+    create_empty_qcow2(&path, 12, 32 * 1024);
+
+    // Pre-allocate clusters 0 and 1 contiguously, and clusters 3 then 2 fragmented.
+    let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, WorkerApi::Mio);
+    worker.run(|s| {
+        assert_eq!(s.write(0, &[0x11; 8192]).0, Status::OK);
+        assert_eq!(s.write(24, &[0x33; 4096]).0, Status::OK);
+        assert_eq!(s.write(16, &[0x22; 4096]).0, Status::OK);
+        assert_eq!(s.flush().0, Status::OK);
+    });
+    worker.shutdown();
+
+    let mut block = Block::new(
+        BlkFileSpec {
+            path: Box::from(path.as_path()),
+            format: ImageFormat::Qcow2,
+            readonly: false,
+            api: WorkerApi::IoUring,
+        },
+        "blk",
+    )
+    .unwrap();
+    let ram_bus = Arc::new(tests::fixture_ram_bus());
+    let ram = ram_bus.load();
+    let regs = tests::fixture_queues(1);
+    let reg = &regs[0];
+    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+    let mut queue = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
+        .unwrap()
+        .unwrap();
+    let (irq_tx, _irq_rx) = flume::unbounded();
+    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+
+    // Multi-segment read spanning contiguous clusters 0..=1 must submit a single Readv SQE.
+    let req = Request {
+        type_: RequestType::IN,
+        reserved: 0,
+        sector: 0,
+    };
+    ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+    ram.write(STATUS_ADDR, &[0xff]).unwrap();
+    guest_q.add_desc(
+        &[(REQ_ADDR, size_of::<Request>() as u32)],
+        &[
+            (BUF_ADDR, 3072),
+            (BUF_ADDR + 0x2000, 5120),
+            (STATUS_ADDR, 1),
+        ],
+    );
+    let mut ring = IoUring::new(2).unwrap();
+    queue
+        .handle_desc(0, &irq_sender, |chain| {
+            let action = VirtioIoUring::handle_desc(&mut block, 0, chain).unwrap();
+            let BufferAction::Sqe(sqe) = action else {
+                panic!("expected contiguous multi-cluster Readv SQE, got {action:?}");
+            };
+            unsafe { ring.submission().push(&sqe) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+            let cqe = ring.completion().next().unwrap();
+            let len = block.complete_desc(0, chain, &cqe).unwrap();
+            Ok(QStatus::Done { len })
+        })
+        .unwrap();
+    let used = guest_q.get_used().unwrap();
+    assert_eq!(used.len, 8192 + 1);
+
+    // Multi-segment read spanning fragmented clusters 2..=3 must complete synchronously via Written.
+    let req = Request {
+        type_: RequestType::IN,
+        reserved: 0,
+        sector: 16,
+    };
+    ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+    ram.write(STATUS_ADDR, &[0xff]).unwrap();
+    guest_q.add_desc(
+        &[(REQ_ADDR, size_of::<Request>() as u32)],
+        &[
+            (BUF_ADDR, 4096),
+            (BUF_ADDR + 0x2000, 4096),
+            (STATUS_ADDR, 1),
+        ],
+    );
+    queue
+        .handle_desc(0, &irq_sender, |chain| {
+            let action = VirtioIoUring::handle_desc(&mut block, 0, chain).unwrap();
+            let BufferAction::Written(len) = action else {
+                panic!(
+                    "expected synchronous Written fallback for fragmented extent, got {action:?}"
+                );
+            };
+            Ok(QStatus::Done { len })
+        })
+        .unwrap();
+    let used = guest_q.get_used().unwrap();
+    assert_eq!(used.len, 8192 + 1);
+    let mut p0 = [0u8; 4096];
+    let mut p1 = [0u8; 4096];
+    ram.read(BUF_ADDR, &mut p0).unwrap();
+    ram.read(BUF_ADDR + 0x2000, &mut p1).unwrap();
+    assert!(p0.iter().all(|&b| b == 0x22));
+    assert!(p1.iter().all(|&b| b == 0x33));
 }

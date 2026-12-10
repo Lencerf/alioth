@@ -469,3 +469,110 @@ pub(crate) fn pwritev_all_cursor(
     }
     Ok(())
 }
+
+/// Completes a vectored read starting at `offset` after `filled` bytes have
+/// already been read, zero-filling any trailing bytes past EOF.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_at_zero_eof_vectored(
+    file: &File,
+    bufs: &mut [IoSliceMut<'_>],
+    offset: u64,
+    filled: usize,
+) -> io::Result<()> {
+    let total: usize = bufs.iter().map(|s| s.len()).sum();
+    if filled >= total {
+        return Ok(());
+    }
+    let Some(cur_offset) = offset.checked_add(filled as u64) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    let mut cursor = BufCursor::default();
+    cursor.advance_mut(bufs, filled);
+    preadv_zero_eof_cursor(file, bufs, &mut cursor, total - filled, cur_offset)
+}
+
+/// Completes a vectored read at `offset` after `filled` bytes have already
+/// been read, zero-padding an unaligned trailing sector (< `SECTOR_SIZE`) past EOF.
+pub(crate) fn read_exact_zero_tail_vectored(
+    file: &File,
+    bufs: &mut [IoSliceMut<'_>],
+    offset: u64,
+    filled: usize,
+) -> io::Result<()> {
+    if let [single] = bufs {
+        return read_exact_zero_tail(file, single, offset, filled);
+    }
+    let total: usize = bufs.iter().map(|s| s.len()).sum();
+    if filled >= total {
+        return Ok(());
+    }
+    let mut remaining = total - filled;
+    let mut cursor = BufCursor::default();
+    cursor.advance_mut(bufs, filled);
+    let mut cur_offset = offset
+        .checked_add(filled as u64)
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+
+    let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
+    while remaining > 0 {
+        cursor.skip_empty_mut(bufs);
+        let (count, collected) = collect_iovecs_mut(bufs, cursor, remaining, &mut iovs);
+        if count == 0 {
+            break;
+        }
+        let res = if count == 1 {
+            let slice = &mut bufs[cursor.idx][cursor.off..cursor.off + collected];
+            file.read_at(slice, cur_offset)
+        } else {
+            preadv_once(file, &iovs[..count], cur_offset)
+        };
+        match res {
+            Ok(0) => {
+                if remaining >= SECTOR_SIZE {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                cursor.fill_zero(bufs, remaining);
+                return Ok(());
+            }
+            Ok(n) => {
+                cursor.advance_mut(bufs, n);
+                remaining -= n;
+                cur_offset = cur_offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Completes a vectored write at `offset` after `written` bytes have already
+/// been written.
+pub(crate) fn write_all_vectored_at(
+    file: &File,
+    bufs: &[IoSlice<'_>],
+    offset: u64,
+    written: usize,
+) -> io::Result<()> {
+    if let [single] = bufs {
+        if written >= single.len() {
+            return Ok(());
+        }
+        let Some(cur_offset) = offset.checked_add(written as u64) else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        return file.write_all_at(&single[written..], cur_offset);
+    }
+    let total: usize = bufs.iter().map(|s| s.len()).sum();
+    if written >= total {
+        return Ok(());
+    }
+    let Some(cur_offset) = offset.checked_add(written as u64) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    let mut cursor = BufCursor::default();
+    cursor.advance_read(bufs, written);
+    pwritev_all_cursor(file, bufs, &mut cursor, total - written, cur_offset)
+}
