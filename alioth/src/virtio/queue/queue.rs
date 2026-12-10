@@ -303,23 +303,44 @@ where
         self.recycle_bufs(chain.readable, chain.writable);
     }
 
-    pub fn handle_deferred(
+    /// Completes one deferred chain and pushes it onto the used ring without
+    /// firing an interrupt yet, returning the used-ring `delta` so callers can
+    /// coalesce interrupts across a batch via [`Queue::flush_deferred_irq`].
+    pub fn finish_deferred(
         &mut self,
         id: u16,
-        q_index: u16,
-        irq_sender: &impl IrqSender,
         mut op: impl FnMut(&mut DescChain) -> Result<u32>,
-    ) -> Result<()> {
+    ) -> Result<u16> {
         let Some(mut deferred) = self.deferred.remove(&id) else {
             return error::InvalidDescriptor { id }.fail();
         };
         let len = op(&mut deferred.chain)?;
         let delta = deferred.chain.delta;
         self.push_used(deferred.chain, len);
+        Ok(delta)
+    }
+
+    /// Raises a queue interrupt if guest interrupts are enabled for the last
+    /// `delta` pushed used-ring entries.
+    pub fn flush_deferred_irq(&self, q_index: u16, delta: u16, irq_sender: &impl IrqSender) {
+        if delta == 0 {
+            return;
+        }
         fence(Ordering::SeqCst);
         if self.q.interrupt_enabled(self.used, delta) {
             irq_sender.queue_irq(q_index);
         }
+    }
+
+    pub fn handle_deferred(
+        &mut self,
+        id: u16,
+        q_index: u16,
+        irq_sender: &impl IrqSender,
+        op: impl FnMut(&mut DescChain) -> Result<u32>,
+    ) -> Result<()> {
+        let delta = self.finish_deferred(id, op)?;
+        self.flush_deferred_irq(q_index, delta, irq_sender);
         Ok(())
     }
 
@@ -329,7 +350,7 @@ where
         irq_sender: &impl IrqSender,
         mut op: impl FnMut(&mut DescChain) -> Result<Status>,
     ) -> Result<()> {
-        let mut send_irq = false;
+        let mut done_delta: u16 = 0;
         let mut ret = Ok(());
         let mut ram = self.q.ram().clone();
         'out: loop {
@@ -397,10 +418,7 @@ where
                     }
                     Ok(Status::Done { len }) => {
                         self.push_used(chain, len);
-                        if !send_irq {
-                            fence(Ordering::SeqCst);
-                            send_irq = self.q.interrupt_enabled(self.used, delta);
-                        }
+                        done_delta = done_delta.saturating_add(delta);
                     }
                     Ok(Status::Deferred) => {
                         let id = chain.id;
@@ -416,8 +434,8 @@ where
             self.q.enable_notification(true);
             fence(Ordering::SeqCst);
         }
-        if send_irq {
-            irq_sender.queue_irq(q_index);
+        if done_delta > 0 {
+            self.flush_deferred_irq(q_index, done_delta, irq_sender);
         }
         ret
     }
