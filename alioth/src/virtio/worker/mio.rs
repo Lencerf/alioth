@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::hint;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
+use std::sync::atomic::{self, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use mio::event::Event;
 #[cfg(target_os = "linux")]
@@ -31,6 +34,10 @@ use crate::virtio::dev::{
 use crate::virtio::queue::{Queue, VirtQueue};
 use crate::virtio::{IrqSender, Result, error};
 
+/// Maximum adaptive busy-polling window before sleeping in `mio::Poll::poll`.
+const POLL_MAX_NS: u64 = 32_000;
+const POLL_INIT_NS: u64 = 8_000;
+
 pub trait VirtioMio: Virtio {
     fn activate<Q, S>(&mut self, feature: u128, active_mio: &mut ActiveMio<'_, Q, S>) -> Result<()>
     where
@@ -45,6 +52,18 @@ pub trait VirtioMio: Virtio {
     where
         Q: VirtQueue,
         S: IrqSender;
+
+    fn handle_queue_polled<Q, S>(
+        &mut self,
+        index: u16,
+        active_mio: &mut ActiveMio<'_, Q, S>,
+    ) -> Result<()>
+    where
+        Q: VirtQueue,
+        S: IrqSender,
+    {
+        self.handle_queue(index, active_mio)
+    }
 
     fn handle_event<Q, S>(
         &mut self,
@@ -137,16 +156,97 @@ where
                 )
                 .context(error::EventSource)?;
         }
+        let adaptive_poll = context.dev.adaptive_poll();
+        let mut poll_ns: u64 = 0;
+        let mut notifications_disabled = false;
         'out: loop {
+            if adaptive_poll && poll_ns > 0 {
+                if !notifications_disabled {
+                    for q in active_mio.queues.iter().flatten() {
+                        q.enable_notification(false);
+                    }
+                    notifications_disabled = true;
+                }
+                let deadline = Instant::now() + Duration::from_nanos(poll_ns);
+                let mut found_work = false;
+                let mut spins = 0u32;
+                loop {
+                    if context.has_wake_event() {
+                        context.sync_ram(&mut active_mio)?;
+                        context.handle_wake_events(&mut active_mio)?;
+                        if context.state != WorkerState::Running {
+                            break 'out;
+                        }
+                        found_work = true;
+                        break;
+                    }
+                    let mut ran_queue = false;
+                    for q_index in 0..active_mio.queues.len() {
+                        if active_mio.queues[q_index]
+                            .as_ref()
+                            .is_some_and(Queue::desc_avail)
+                        {
+                            context.sync_ram(&mut active_mio)?;
+                            context
+                                .dev
+                                .handle_queue_polled(q_index as u16, &mut active_mio)?;
+                            ran_queue = true;
+                        }
+                    }
+                    if ran_queue {
+                        found_work = true;
+                        break;
+                    }
+                    spins = spins.wrapping_add(1);
+                    if spins & 0x1f == 0 && Instant::now() >= deadline {
+                        break;
+                    }
+                    hint::spin_loop();
+                }
+                if found_work {
+                    poll_ns = (poll_ns * 2).min(POLL_MAX_NS);
+                    continue;
+                }
+                poll_ns = 0;
+                if notifications_disabled {
+                    for q in active_mio.queues.iter().flatten() {
+                        q.enable_notification(true);
+                    }
+                    atomic::fence(Ordering::SeqCst);
+                    notifications_disabled = false;
+                    let mut ran_queue = false;
+                    for q_index in 0..active_mio.queues.len() {
+                        if active_mio.queues[q_index]
+                            .as_ref()
+                            .is_some_and(Queue::desc_avail)
+                        {
+                            context.sync_ram(&mut active_mio)?;
+                            context.dev.handle_queue(q_index as u16, &mut active_mio)?;
+                            ran_queue = true;
+                        }
+                    }
+                    if ran_queue {
+                        poll_ns = POLL_INIT_NS;
+                        continue;
+                    }
+                }
+            }
             active_mio
                 .poll
                 .poll(&mut events, None)
                 .context(error::PollEvents)?;
+            let mut did_queue = false;
             for event in events.iter() {
+                if event.token().0 as u64 & TOKEN_QUEUE == TOKEN_QUEUE {
+                    did_queue = true;
+                }
                 context.handle_event(event, &mut active_mio)?;
                 if context.state != WorkerState::Running {
                     break 'out;
                 }
+            }
+            if adaptive_poll && did_queue {
+                poll_ns = POLL_INIT_NS;
             }
         }
         #[cfg(target_os = "linux")]

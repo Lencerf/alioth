@@ -86,6 +86,12 @@ pub trait Virtio: Debug + Send + Sync + 'static {
     }
     #[cfg(target_os = "linux")]
     fn set_vu_channel(&mut self, _channel: Arc<VuChannel>) {}
+    /// Returns `true` when the worker may briefly busy-poll virtqueues for
+    /// lower latency when busy (safe for request queues like virtio-blk, not
+    /// for RX buffer pools that stay populated while idle).
+    fn adaptive_poll(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -547,6 +553,10 @@ where
     fn ack_reset(&self, seq: u64) {
         log::debug!("{}: reset {seq} completed", self.dev.name());
         self.report(WorkerReport::ResetDone { seq });
+    }
+
+    pub(crate) fn has_wake_event(&self) -> bool {
+        !self.param.event_rx.is_empty()
     }
 
     pub(crate) fn sync_ram<B>(&mut self, backend: &mut B) -> Result<()>
