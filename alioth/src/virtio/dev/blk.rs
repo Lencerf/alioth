@@ -38,6 +38,12 @@ use serde_aco::Help;
 use snafu::ResultExt;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
+#[cfg(target_os = "linux")]
+use crate::blk::AlignedBuf;
+#[cfg(target_os = "linux")]
+use crate::blk::BufCursor;
+#[cfg(target_os = "linux")]
+use crate::blk::qcow2::AsyncWritePrep;
 use crate::blk::qcow2::Qcow2;
 use crate::blk::{self, ImageFormat, LockedFile, SECTOR_SIZE};
 use crate::sync::notifier::Notifier;
@@ -213,10 +219,32 @@ impl BlkBackend {
 }
 
 #[cfg(target_os = "linux")]
+const ALLOC_BUF_POOL_MAX: usize = 64;
+
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 enum Qcow2InFlight {
-    Read { host_offset: u64, total_len: u32 },
-    Write { host_offset: u64, total_len: u32 },
+    Read {
+        host_offset: u64,
+        total_len: u32,
+    },
+    Write {
+        host_offset: u64,
+        total_len: u32,
+    },
+    AllocFull {
+        first_guest_cluster: u64,
+        count: usize,
+        host_offset: u64,
+        total_len: u32,
+    },
+    AllocSubCluster {
+        guest_cluster: u64,
+        host_offset: u64,
+        in_cluster: usize,
+        data_len: usize,
+        buf: AlignedBuf,
+    },
     Flush,
 }
 
@@ -408,6 +436,14 @@ fn build_write_sqe(fd: UringFd, data: &[IoSlice<'_>], info: IovInfo, offset: u64
 }
 
 #[cfg(target_os = "linux")]
+fn build_write_buf_sqe(fd: UringFd, ptr: *const u8, len: u32, offset: u64) -> Sqe {
+    match fd {
+        UringFd::Raw(fd) => opcode::Write::new(fd, ptr, len).offset(offset).build(),
+        UringFd::Fixed(fd) => opcode::Write::new(fd, ptr, len).offset(offset).build(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn build_fsync_sqe(fd: UringFd) -> Sqe {
     match fd {
         UringFd::Raw(fd) => opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build(),
@@ -420,6 +456,8 @@ fn build_fsync_sqe(fd: UringFd) -> Sqe {
 struct UringState {
     fixed_fd: Option<u32>,
     qcow2_in_flight: InFlightTable,
+    in_flight_allocs: Vec<(u64, u64)>,
+    alloc_buf_pool: Vec<AlignedBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -428,6 +466,8 @@ impl UringState {
         Self {
             fixed_fd: None,
             qcow2_in_flight: InFlightTable::new(),
+            in_flight_allocs: Vec::new(),
+            alloc_buf_pool: Vec::new(),
         }
     }
 }
@@ -505,6 +545,33 @@ impl Block {
                 BlkBackend::Qcow2(img) => img.file().as_raw_fd(),
             };
             UringFd::Raw(Fd(raw))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn overlaps_in_flight_alloc(
+        in_flight_allocs: &[(u64, u64)],
+        first_cluster: u64,
+        last_cluster: u64,
+    ) -> bool {
+        !in_flight_allocs.is_empty()
+            && in_flight_allocs
+                .iter()
+                .any(|&(a, b)| first_cluster <= b && last_cluster >= a)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remove_in_flight_alloc(
+        in_flight_allocs: &mut Vec<(u64, u64)>,
+        first_cluster: u64,
+        last_cluster: u64,
+    ) {
+        if let Some(pos) = in_flight_allocs
+            .iter()
+            .position(|&(a, b)| a == first_cluster && b == last_cluster)
+        {
+            in_flight_allocs.swap_remove(pos);
         }
     }
 
@@ -842,6 +909,7 @@ impl VirtioIoUring for Block {
     fn reset(&mut self) {
         self.uring.fixed_fd = None;
         self.uring.qcow2_in_flight.clear();
+        self.uring.in_flight_allocs.clear();
         if let BlkBackend::Qcow2(img) = &mut self.disk
             && let Err(e) = img.flush_metadata()
         {
@@ -913,46 +981,57 @@ impl VirtioIoUring for Block {
                     offset,
                     status,
                 },
-            ) => match img.map_contiguous_extent(offset, info.total_len, false) {
-                Ok(Some(host_offset)) if info.is_aligned(host_offset, img.dio_align()) => {
-                    self.uring.qcow2_in_flight.insert(
-                        chain_id,
-                        Qcow2InFlight::Read {
-                            host_offset,
-                            total_len: info.total_len as u32,
-                        },
-                    );
-                    Ok(BufferAction::Sqe(build_read_sqe(
-                        fd,
-                        data,
-                        info,
-                        host_offset,
-                    )))
-                }
-                Ok(_) => {
-                    // Drain any in-flight SQEs before running a synchronous
-                    // fragmented/backing/compressed/unaligned read so ordering is preserved.
-                    if !self.uring.qcow2_in_flight.is_empty() {
+            ) => {
+                let total_len = info.total_len;
+                if total_len > 0 && !self.uring.in_flight_allocs.is_empty() {
+                    let first_c = offset >> img.cluster_bits();
+                    let last_c = (offset + total_len as u64 - 1) >> img.cluster_bits();
+                    if Self::overlaps_in_flight_alloc(&self.uring.in_flight_allocs, first_c, last_c)
+                    {
                         return Ok(BufferAction::Break);
                     }
-                    match img.read_vectored_at(data, offset) {
-                        Ok(()) => {
-                            *status = Status::OK.into();
-                            Ok(BufferAction::Written(info.total_len as u32 + 1))
+                }
+                match img.map_contiguous_extent(offset, total_len, false) {
+                    Ok(Some(host_offset)) if info.is_aligned(host_offset, img.dio_align()) => {
+                        self.uring.qcow2_in_flight.insert(
+                            chain_id,
+                            Qcow2InFlight::Read {
+                                host_offset,
+                                total_len: total_len as u32,
+                            },
+                        );
+                        Ok(BufferAction::Sqe(build_read_sqe(
+                            fd,
+                            data,
+                            info,
+                            host_offset,
+                        )))
+                    }
+                    Ok(_) => {
+                        // Drain any in-flight SQEs before running a synchronous
+                        // fragmented/backing/compressed/unaligned read so ordering is preserved.
+                        if !self.uring.qcow2_in_flight.is_empty() {
+                            return Ok(BufferAction::Break);
                         }
-                        Err(e) => {
-                            log::error!("{}: read: {e}", self.name);
-                            *status = Status::IOERR.into();
-                            Ok(BufferAction::Written(1))
+                        match img.read_vectored_at(data, offset) {
+                            Ok(()) => {
+                                *status = Status::OK.into();
+                                Ok(BufferAction::Written(total_len as u32 + 1))
+                            }
+                            Err(e) => {
+                                log::error!("{}: read: {e}", self.name);
+                                *status = Status::IOERR.into();
+                                Ok(BufferAction::Written(1))
+                            }
                         }
                     }
+                    Err(e) => {
+                        log::error!("{}: read map: {e}", self.name);
+                        *status = Status::IOERR.into();
+                        Ok(BufferAction::Written(1))
+                    }
                 }
-                Err(e) => {
-                    log::error!("{}: read map: {e}", self.name);
-                    *status = Status::IOERR.into();
-                    Ok(BufferAction::Written(1))
-                }
-            },
+            }
             (
                 BlkBackend::Qcow2(img),
                 BlkRequest::Out {
@@ -961,42 +1040,109 @@ impl VirtioIoUring for Block {
                     offset,
                     status,
                 },
-            ) => match img.map_contiguous_extent(offset, info.total_len, true) {
-                Ok(Some(host_offset)) if info.is_aligned(host_offset, img.dio_align()) => {
-                    self.uring.qcow2_in_flight.insert(
-                        chain_id,
-                        Qcow2InFlight::Write {
-                            host_offset,
-                            total_len: info.total_len as u32,
-                        },
-                    );
-                    Ok(BufferAction::Sqe(build_write_sqe(
-                        fd,
-                        data,
-                        info,
-                        host_offset,
-                    )))
-                }
-                Ok(_) => {
-                    // Drain in-flight SQEs before mutating L1/L2/refcount metadata or running bounce I/O.
-                    if !self.uring.qcow2_in_flight.is_empty() {
+            ) => {
+                let total_len = info.total_len;
+                if total_len > 0 && !self.uring.in_flight_allocs.is_empty() {
+                    let first_c = offset >> img.cluster_bits();
+                    let last_c = (offset + total_len as u64 - 1) >> img.cluster_bits();
+                    if Self::overlaps_in_flight_alloc(&self.uring.in_flight_allocs, first_c, last_c)
+                    {
                         return Ok(BufferAction::Break);
                     }
-                    match img.write_vectored_at(data, offset) {
-                        Ok(()) => *status = Status::OK.into(),
-                        Err(e) => {
-                            log::error!("{}: write: {e}", self.name);
-                            *status = Status::IOERR.into();
-                        }
+                }
+                let dio_aligned = info.is_aligned(offset, img.dio_align());
+                match img.prepare_async_write(offset, total_len, dio_aligned) {
+                    Ok(Some(AsyncWritePrep::Direct { host_offset })) => {
+                        self.uring.qcow2_in_flight.insert(
+                            chain_id,
+                            Qcow2InFlight::Write {
+                                host_offset,
+                                total_len: total_len as u32,
+                            },
+                        );
+                        Ok(BufferAction::Sqe(build_write_sqe(
+                            fd,
+                            data,
+                            info,
+                            host_offset,
+                        )))
                     }
-                    Ok(BufferAction::Written(1))
+                    Ok(Some(AsyncWritePrep::AllocFull {
+                        first_guest_cluster,
+                        count,
+                        host_offset,
+                    })) => {
+                        self.uring
+                            .in_flight_allocs
+                            .push((first_guest_cluster, first_guest_cluster + count as u64 - 1));
+                        self.uring.qcow2_in_flight.insert(
+                            chain_id,
+                            Qcow2InFlight::AllocFull {
+                                first_guest_cluster,
+                                count,
+                                host_offset,
+                                total_len: total_len as u32,
+                            },
+                        );
+                        Ok(BufferAction::Sqe(build_write_sqe(
+                            fd,
+                            data,
+                            info,
+                            host_offset,
+                        )))
+                    }
+                    Ok(Some(AsyncWritePrep::AllocSubCluster {
+                        guest_cluster,
+                        in_cluster,
+                        host_offset,
+                    })) => {
+                        let cluster_size = img.cluster_size() as usize;
+                        let mut buf = self
+                            .uring
+                            .alloc_buf_pool
+                            .pop()
+                            .filter(|b| b.len() == cluster_size)
+                            .unwrap_or_else(|| AlignedBuf::new_zeroed(cluster_size));
+                        let mut cursor = BufCursor::default();
+                        cursor.copy_to_slice(data, &mut buf[in_cluster..in_cluster + total_len]);
+                        let sqe =
+                            build_write_buf_sqe(fd, buf.as_ptr(), cluster_size as u32, host_offset);
+                        self.uring
+                            .in_flight_allocs
+                            .push((guest_cluster, guest_cluster));
+                        self.uring.qcow2_in_flight.insert(
+                            chain_id,
+                            Qcow2InFlight::AllocSubCluster {
+                                guest_cluster,
+                                host_offset,
+                                in_cluster,
+                                data_len: total_len,
+                                buf,
+                            },
+                        );
+                        Ok(BufferAction::Sqe(sqe))
+                    }
+                    Ok(None) => {
+                        // Drain in-flight SQEs before mutating L1/L2/refcount metadata or running bounce I/O.
+                        if !self.uring.qcow2_in_flight.is_empty() {
+                            return Ok(BufferAction::Break);
+                        }
+                        match img.write_vectored_at(data, offset) {
+                            Ok(()) => *status = Status::OK.into(),
+                            Err(e) => {
+                                log::error!("{}: write: {e}", self.name);
+                                *status = Status::IOERR.into();
+                            }
+                        }
+                        Ok(BufferAction::Written(1))
+                    }
+                    Err(e) => {
+                        log::error!("{}: write map: {e}", self.name);
+                        *status = Status::IOERR.into();
+                        Ok(BufferAction::Written(1))
+                    }
                 }
-                Err(e) => {
-                    log::error!("{}: write map: {e}", self.name);
-                    *status = Status::IOERR.into();
-                    Ok(BufferAction::Written(1))
-                }
-            },
+            }
             (BlkBackend::Qcow2(img), BlkRequest::Flush { status }) => {
                 // Ensure all previously submitted writes finish before flushing.
                 if !self.uring.qcow2_in_flight.is_empty() {
@@ -1025,7 +1171,7 @@ impl VirtioIoUring for Block {
             Status::IOERR
         };
 
-        if let BlkBackend::Qcow2(img) = &self.disk {
+        if let BlkBackend::Qcow2(img) = &mut self.disk {
             let Some(op) = self.uring.qcow2_in_flight.remove(chain.id()) else {
                 return error::InvalidBuffer.fail();
             };
@@ -1083,6 +1229,103 @@ impl VirtioIoUring for Block {
                         }
                     }
                     *status = Status::OK.into();
+                    Ok(1)
+                }
+                Qcow2InFlight::AllocFull {
+                    first_guest_cluster,
+                    count,
+                    host_offset,
+                    total_len,
+                } => {
+                    Self::remove_in_flight_alloc(
+                        &mut self.uring.in_flight_allocs,
+                        first_guest_cluster,
+                        first_guest_cluster + count as u64 - 1,
+                    );
+                    let Ok(written) = usize::try_from(result) else {
+                        let _ = img.abort_async_alloc(host_offset, count);
+                        *status = Status::IOERR.into();
+                        return Ok(1);
+                    };
+                    if written < total_len as usize {
+                        let [_, data_out @ ..] = &chain.readable[..] else {
+                            let _ = img.abort_async_alloc(host_offset, count);
+                            return error::InvalidBuffer.fail();
+                        };
+                        if let Err(e) = blk::write_all_vectored_at(
+                            img.locked_file(),
+                            data_out,
+                            host_offset,
+                            written,
+                        ) {
+                            log::error!("{}: queue-{q_index} alloc write: {e}", self.name);
+                            let _ = img.abort_async_alloc(host_offset, count);
+                            *status = Status::IOERR.into();
+                            return Ok(1);
+                        }
+                    }
+                    if let Err(e) = img.commit_async_alloc(first_guest_cluster, count, host_offset)
+                    {
+                        log::error!("{}: queue-{q_index} alloc commit: {e}", self.name);
+                        let _ = img.abort_async_alloc(host_offset, count);
+                        *status = Status::IOERR.into();
+                        return Ok(1);
+                    }
+                    *status = Status::OK.into();
+                    Ok(1)
+                }
+                Qcow2InFlight::AllocSubCluster {
+                    guest_cluster,
+                    host_offset,
+                    in_cluster,
+                    data_len,
+                    mut buf,
+                } => {
+                    Self::remove_in_flight_alloc(
+                        &mut self.uring.in_flight_allocs,
+                        guest_cluster,
+                        guest_cluster,
+                    );
+                    let mut ok = false;
+                    if let Ok(written) = usize::try_from(result) {
+                        let write_ok = if written < buf.len() {
+                            blk::write_all_at_locked(
+                                img.locked_file(),
+                                &buf[written..],
+                                host_offset + written as u64,
+                            )
+                        } else {
+                            Ok(())
+                        };
+                        match write_ok {
+                            Ok(()) => {
+                                if let Err(e) =
+                                    img.commit_async_alloc(guest_cluster, 1, host_offset)
+                                {
+                                    log::error!(
+                                        "{}: queue-{q_index} sub-cluster commit: {e}",
+                                        self.name
+                                    );
+                                } else {
+                                    ok = true;
+                                }
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    "{}: queue-{q_index} sub-cluster write: {e}",
+                                    self.name
+                                );
+                            }
+                        }
+                    }
+                    if !ok {
+                        let _ = img.abort_async_alloc(host_offset, 1);
+                    }
+                    if self.uring.alloc_buf_pool.len() < ALLOC_BUF_POOL_MAX {
+                        buf[in_cluster..in_cluster + data_len].fill(0);
+                        self.uring.alloc_buf_pool.push(buf);
+                    }
+                    *status = if ok { Status::OK } else { Status::IOERR }.into();
                     Ok(1)
                 }
                 Qcow2InFlight::Flush => {

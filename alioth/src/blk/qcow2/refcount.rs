@@ -265,6 +265,72 @@ impl RefcountTable {
         }
     }
 
+    /// Allocates `count` physically contiguous free host clusters if available
+    /// directly in the active refcount block, returning the first host byte
+    /// offset or `None` if a contiguous run is not immediately available.
+    #[cfg(target_os = "linux")]
+    pub(super) fn alloc_contiguous_clusters(
+        &mut self,
+        file: &LockedFile,
+        count: usize,
+    ) -> io::Result<Option<u64>> {
+        if count == 0 {
+            return Ok(None);
+        }
+        if count == 1 {
+            return self.alloc_cluster(file).map(Some);
+        }
+        let c = self.free_cluster_index.max(1);
+        let rt_idx = (c / self.rb_entries) as usize;
+        let rb_idx = (c % self.rb_entries) as usize;
+        if rt_idx >= self.table.len() {
+            return Ok(None);
+        }
+        let rb_offset = self.table[rt_idx];
+        if rb_offset == 0 {
+            return Ok(None);
+        }
+        let rb_entries = self.rb_entries as usize;
+        let Some(end_idx) = rb_idx.checked_add(count) else {
+            return Ok(None);
+        };
+        if end_idx > rb_entries {
+            return Ok(None);
+        }
+        let Some(end_off) = (c + count as u64).checked_shl(self.cluster_bits) else {
+            return Ok(None);
+        };
+        if end_off >= QCOW2_MAX_HOST_OFFSET {
+            return Ok(None);
+        }
+        let order = self.refcount_order;
+        let cluster_bits = self.cluster_bits;
+        let block = self.load_block(file, rb_offset)?;
+        if !(rb_idx..end_idx).all(|i| read_entry(block, i, order) == 0) {
+            return Ok(None);
+        }
+        for i in rb_idx..end_idx {
+            write_entry(block, i, order, 1);
+        }
+        self.cache.mark_dirty(rb_offset);
+        self.free_cluster_index = c + count as u64;
+        Ok(Some(c << cluster_bits))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn free_clusters(
+        &mut self,
+        file: &LockedFile,
+        host_offset: u64,
+        count: usize,
+    ) -> io::Result<()> {
+        let first = host_offset >> self.cluster_bits;
+        for i in 0..count as u64 {
+            self.update_refcount(file, first + i, -1)?;
+        }
+        Ok(())
+    }
+
     /// Allocates a new refcount block for `table[rt_idx] == 0` and immediately
     /// allocates one data/metadata cluster from it.
     fn alloc_in_new_block(&mut self, file: &LockedFile, rt_idx: usize) -> io::Result<u64> {

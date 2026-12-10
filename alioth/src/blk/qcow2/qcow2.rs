@@ -38,6 +38,28 @@ use crate::utils::endian::Bu64;
 const L2_CACHE_CAPACITY: usize = 64;
 const MAX_BACKING_DEPTH: usize = 16;
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+pub enum AsyncWritePrep {
+    /// All clusters in the range are already allocated (`rc1 == 1`) and
+    /// physically contiguous at `host_offset`.
+    Direct { host_offset: u64 },
+    /// Full-cluster sparse write: `count` contiguous host clusters were
+    /// allocated at `host_offset` and await L2 commit after data write.
+    AllocFull {
+        first_guest_cluster: u64,
+        count: usize,
+        host_offset: u64,
+    },
+    /// Sub-cluster sparse write into a single unallocated/plain-zero cluster
+    /// on a standalone image (no backing file) that requires full-cluster zeroing.
+    AllocSubCluster {
+        guest_cluster: u64,
+        in_cluster: usize,
+        host_offset: u64,
+    },
+}
+
 enum Backing {
     Raw { file: LockedFile, size: u64 },
     Qcow2(Box<Qcow2>),
@@ -348,6 +370,10 @@ impl Qcow2 {
         self.inner.cluster_size
     }
 
+    pub fn cluster_bits(&self) -> u32 {
+        self.inner.cluster_bits
+    }
+
     pub fn file(&self) -> &File {
         &self.inner.file
     }
@@ -359,6 +385,52 @@ impl Qcow2 {
     #[cfg(target_os = "linux")]
     pub(crate) fn locked_file(&self) -> &LockedFile {
         &self.inner.file
+    }
+
+    /// Prepares an asynchronous `io_uring` write for `[guest_offset, guest_offset + len)`.
+    ///
+    /// Handles three async cases:
+    /// 1. Already-allocated contiguous `rc1 == 1` extent (`AsyncWritePrep::Direct`).
+    /// 2. Full-cluster aligned sparse/zero allocation when `direct_iov_aligned` is true
+    ///    (`AsyncWritePrep::AllocFull`).
+    /// 3. Sub-cluster sparse/zero allocation on a standalone image with no backing file
+    ///    (`AsyncWritePrep::AllocSubCluster`).
+    #[cfg(target_os = "linux")]
+    pub fn prepare_async_write(
+        &mut self,
+        guest_offset: u64,
+        len: usize,
+        direct_iov_aligned: bool,
+    ) -> io::Result<Option<AsyncWritePrep>> {
+        let Some(refcounts) = self.refcounts.as_mut() else {
+            return Ok(None);
+        };
+        self.inner
+            .prepare_async_write(refcounts, guest_offset, len, direct_iov_aligned)
+    }
+
+    /// Commits L2 mappings after an asynchronous allocating data write completes.
+    #[cfg(target_os = "linux")]
+    pub fn commit_async_alloc(
+        &mut self,
+        first_guest_cluster: u64,
+        count: usize,
+        host_offset: u64,
+    ) -> io::Result<()> {
+        let Some(refcounts) = self.refcounts.as_mut() else {
+            return Err(ErrorKind::PermissionDenied.into());
+        };
+        self.inner
+            .commit_async_alloc(refcounts, first_guest_cluster, count, host_offset)
+    }
+
+    /// Releases previously allocated clusters if an asynchronous allocating write fails.
+    #[cfg(target_os = "linux")]
+    pub fn abort_async_alloc(&mut self, host_offset: u64, count: usize) -> io::Result<()> {
+        if let Some(rc) = self.refcounts.as_mut() {
+            rc.free_clusters(&self.inner.file, host_offset, count)?;
+        }
+        Ok(())
     }
 
     /// Translates a guest I/O range `[guest_offset, guest_offset + len)` to a
@@ -428,6 +500,127 @@ impl Qcow2 {
 }
 
 impl Qcow2Inner {
+    /// Checks whether `guest_cluster` is unallocated or a plain zero cluster
+    /// (zero bit set, no preallocated host cluster).
+    #[cfg(target_os = "linux")]
+    fn is_unallocated_or_plain_zero(
+        &mut self,
+        refcounts: &mut RefcountTable,
+        guest_cluster: u64,
+    ) -> io::Result<bool> {
+        let l1_idx = (guest_cluster / self.l2_entries) as usize;
+        let l2_idx = (guest_cluster % self.l2_entries) as usize;
+        let Some(&raw_l1) = self.l1_table.get(l1_idx) else {
+            return Ok(false);
+        };
+        let l2_offset = Qcow2L1(raw_l1).l2_offset();
+        if l2_offset == 0 {
+            return Ok(true);
+        }
+        let l2_entry = Qcow2L2(self.read_l2_entry(Some(refcounts), l2_offset, l2_idx)?);
+        if l2_entry.compressed() {
+            return Ok(false);
+        }
+        let std_desc = Qcow2StdDesc(l2_entry.desc());
+        Ok(std_desc.cluster_offset() == 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_async_write(
+        &mut self,
+        refcounts: &mut RefcountTable,
+        guest_offset: u64,
+        len: usize,
+        direct_iov_aligned: bool,
+    ) -> io::Result<Option<AsyncWritePrep>> {
+        if len == 0 {
+            return Ok(None);
+        }
+        let Some(end) = guest_offset.checked_add(len as u64) else {
+            return Ok(None);
+        };
+        if end > self.virtual_size {
+            return Ok(None);
+        }
+        let first_cluster = guest_offset >> self.cluster_bits;
+        let last_cluster = (end - 1) >> self.cluster_bits;
+
+        // 1. Fast path: already allocated contiguous rc1 == 1 extent.
+        if let Some(host_offset) =
+            self.map_contiguous_extent(Some(refcounts), guest_offset, len, true)?
+        {
+            if !direct_iov_aligned {
+                return Ok(None);
+            }
+            return Ok(Some(AsyncWritePrep::Direct { host_offset }));
+        }
+
+        // 2. Full-cluster sparse allocation (zero-RMW, direct from guest buffers).
+        if direct_iov_aligned
+            && (guest_offset & self.cluster_mask) == 0
+            && (len as u64 & self.cluster_mask) == 0
+        {
+            let count = (len as u64 >> self.cluster_bits) as usize;
+            for gc in first_cluster..first_cluster + count as u64 {
+                if !self.is_unallocated_or_plain_zero(refcounts, gc)? {
+                    return Ok(None);
+                }
+            }
+            let first_l1 = (first_cluster / self.l2_entries) as usize;
+            let last_l1 = (last_cluster / self.l2_entries) as usize;
+            for l1_idx in first_l1..=last_l1 {
+                self.ensure_l2_table(refcounts, l1_idx)?;
+            }
+            if let Some(host_offset) = refcounts.alloc_contiguous_clusters(&self.file, count)? {
+                return Ok(Some(AsyncWritePrep::AllocFull {
+                    first_guest_cluster: first_cluster,
+                    count,
+                    host_offset,
+                }));
+            }
+            return Ok(None);
+        }
+
+        // 3. Sub-cluster sparse allocation on a standalone image (no backing file):
+        //    untouched cluster bytes are zeroes.
+        if first_cluster == last_cluster
+            && self.backing.is_none()
+            && self.cluster_size as usize >= self.file.dio_align()
+            && self.is_unallocated_or_plain_zero(refcounts, first_cluster)?
+        {
+            let l1_idx = (first_cluster / self.l2_entries) as usize;
+            self.ensure_l2_table(refcounts, l1_idx)?;
+            let host_offset = refcounts.alloc_cluster(&self.file)?;
+            let in_cluster = (guest_offset & self.cluster_mask) as usize;
+            return Ok(Some(AsyncWritePrep::AllocSubCluster {
+                guest_cluster: first_cluster,
+                in_cluster,
+                host_offset,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn commit_async_alloc(
+        &mut self,
+        refcounts: &mut RefcountTable,
+        first_guest_cluster: u64,
+        count: usize,
+        host_offset: u64,
+    ) -> io::Result<()> {
+        for i in 0..count {
+            let gc = first_guest_cluster + i as u64;
+            let l1_idx = (gc / self.l2_entries) as usize;
+            let l2_idx = (gc % self.l2_entries) as usize;
+            let l2_offset = Qcow2L1(self.l1_table[l1_idx]).l2_offset();
+            let entry = (host_offset + i as u64 * self.cluster_size) | QCOW2_OFLAG_COPIED;
+            self.write_l2_entry(refcounts, l2_offset, l2_idx, entry)?;
+        }
+        Ok(())
+    }
+
     fn map_contiguous_extent(
         &mut self,
         mut refcounts: Option<&mut RefcountTable>,

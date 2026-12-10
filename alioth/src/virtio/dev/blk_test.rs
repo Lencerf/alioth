@@ -1335,3 +1335,229 @@ fn vectored_contiguous_iov_coalescing() {
     .unwrap();
     assert_eq!(actual, expected);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn io_uring_qcow2_concurrent_async_alloc_and_collision() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("async_alloc.qcow2");
+    // 4 KiB clusters, 64 KiB virtual disk (16 unallocated clusters).
+    create_empty_qcow2(&path, 12, 64 * 1024);
+
+    let mut block = Block::new(
+        BlkFileSpec {
+            path: Box::from(path.as_path()),
+            format: ImageFormat::Qcow2,
+            readonly: false,
+            direct: false,
+            api: WorkerApi::IoUring,
+        },
+        "blk",
+    )
+    .unwrap();
+    let ram_bus = Arc::new(tests::fixture_ram_bus());
+    let ram = ram_bus.load();
+    let regs = tests::fixture_queues(1);
+    let reg = &regs[0];
+    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+    let mut queue = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
+        .unwrap()
+        .unwrap();
+    let (irq_tx, _irq_rx) = flume::unbounded();
+    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+
+    // Request 0: full-cluster sparse write spanning clusters 0..=1 (8 KiB).
+    let req0_addr = REQ_ADDR;
+    let buf0_addr = BUF_ADDR;
+    let st0_addr = STATUS_ADDR;
+    let payload0: Vec<u8> = (0..8192).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
+    ram.write(
+        req0_addr,
+        Request {
+            type_: RequestType::OUT,
+            reserved: 0,
+            sector: 0,
+        }
+        .as_bytes(),
+    )
+    .unwrap();
+    ram.write(buf0_addr, &payload0).unwrap();
+    ram.write(st0_addr, &[0xff]).unwrap();
+    let id0 = guest_q.add_desc(
+        &[
+            (req0_addr, size_of::<Request>() as u32),
+            (buf0_addr, 4096),
+            (buf0_addr + 4096, 4096),
+        ],
+        &[(st0_addr, 1)],
+    );
+
+    // Request 1: sub-cluster sparse write in cluster 3 (offset 3*4096 + 512, len 1024).
+    let req1_addr = REQ_ADDR + 0x40;
+    let buf1_addr = BUF_ADDR + 0x4000;
+    let st1_addr = STATUS_ADDR + 0x10;
+    let payload1 = vec![0xa5u8; 1024];
+    ram.write(
+        req1_addr,
+        Request {
+            type_: RequestType::OUT,
+            reserved: 0,
+            sector: 3 * 8 + 1,
+        }
+        .as_bytes(),
+    )
+    .unwrap();
+    ram.write(buf1_addr, &payload1).unwrap();
+    ram.write(st1_addr, &[0xff]).unwrap();
+    let id1 = guest_q.add_desc(
+        &[
+            (req1_addr, size_of::<Request>() as u32),
+            (buf1_addr, payload1.len() as u32),
+        ],
+        &[(st1_addr, 1)],
+    );
+
+    // Request 2: read overlapping in-flight allocating cluster 3 -> must return Break!
+    let req2_addr = REQ_ADDR + 0x80;
+    let buf2_addr = BUF_ADDR + 0x8000;
+    let st2_addr = STATUS_ADDR + 0x20;
+    ram.write(
+        req2_addr,
+        Request {
+            type_: RequestType::IN,
+            reserved: 0,
+            sector: 3 * 8,
+        }
+        .as_bytes(),
+    )
+    .unwrap();
+    ram.write(buf2_addr, &[0xeeu8; 4096]).unwrap();
+    ram.write(st2_addr, &[0xff]).unwrap();
+    guest_q.add_desc(
+        &[(req2_addr, size_of::<Request>() as u32)],
+        &[(buf2_addr, 4096), (st2_addr, 1)],
+    );
+
+    let mut ring = IoUring::new(8).unwrap();
+    let mut submitted = 0usize;
+    let mut saw_break = false;
+    queue
+        .handle_desc(0, &irq_sender, |chain| {
+            let id = chain.id();
+            match VirtioIoUring::handle_desc(&mut block, 0, chain).unwrap() {
+                BufferAction::Sqe(sqe) => {
+                    let sqe = sqe.user_data(id as u64);
+                    unsafe { ring.submission().push(&sqe) }.unwrap();
+                    submitted += 1;
+                    Ok(QStatus::Deferred)
+                }
+                BufferAction::Break => {
+                    saw_break = true;
+                    Ok(QStatus::Break)
+                }
+                other => panic!("unexpected action for chain {id}: {other:?}"),
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        submitted, 2,
+        "both full and sub-cluster sparse writes must submit SQEs concurrently"
+    );
+    assert!(
+        saw_break,
+        "overlapping read on in-flight allocating cluster must Break"
+    );
+
+    // Complete both async allocation SQEs.
+    ring.submit_and_wait(2).unwrap();
+    let cqes: Vec<_> = ring.completion().collect();
+    assert_eq!(cqes.len(), 2);
+    for cqe in cqes {
+        let id = cqe.user_data() as u16;
+        assert!(id == id0 || id == id1);
+        queue
+            .handle_deferred(id, 0, &irq_sender, |chain| {
+                block.complete_desc(0, chain, &cqe)
+            })
+            .unwrap();
+    }
+    let mut st0 = [0u8; 1];
+    let mut st1 = [0u8; 1];
+    ram.read(st0_addr, &mut st0).unwrap();
+    ram.read(st1_addr, &mut st1).unwrap();
+    assert_eq!(st0[0], Status::OK.into());
+    assert_eq!(st1[0], Status::OK.into());
+
+    // Now request 2 (read of cluster 3) must proceed via Readv SQE and see zeros + payload1 + zeros.
+    queue
+        .handle_desc(0, &irq_sender, |chain| {
+            let BufferAction::Sqe(sqe) = VirtioIoUring::handle_desc(&mut block, 0, chain).unwrap()
+            else {
+                panic!("expected Read SQE after cluster 3 commit");
+            };
+            unsafe { ring.submission().push(&sqe) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+            let cqe = ring.completion().next().unwrap();
+            let len = block.complete_desc(0, chain, &cqe).unwrap();
+            Ok(QStatus::Done { len })
+        })
+        .unwrap();
+    let mut read_back = vec![0u8; 4096];
+    ram.read(buf2_addr, &mut read_back).unwrap();
+    let mut expected = vec![0u8; 4096];
+    expected[512..1536].copy_from_slice(&payload1);
+    assert_eq!(read_back, expected);
+
+    // Flush metadata and verify full data + qemu-img check.
+    let req3_addr = REQ_ADDR + 0xc0;
+    let st3_addr = STATUS_ADDR + 0x30;
+    ram.write(
+        req3_addr,
+        Request {
+            type_: RequestType::FLUSH,
+            reserved: 0,
+            sector: 0,
+        }
+        .as_bytes(),
+    )
+    .unwrap();
+    ram.write(st3_addr, &[0xff]).unwrap();
+    guest_q.add_desc(
+        &[(req3_addr, size_of::<Request>() as u32)],
+        &[(st3_addr, 1)],
+    );
+    queue
+        .handle_desc(0, &irq_sender, |chain| {
+            let BufferAction::Sqe(sqe) = VirtioIoUring::handle_desc(&mut block, 0, chain).unwrap()
+            else {
+                panic!("expected Fsync SQE for Flush");
+            };
+            unsafe { ring.submission().push(&sqe) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+            let cqe = ring.completion().next().unwrap();
+            let len = block.complete_desc(0, chain, &cqe).unwrap();
+            Ok(QStatus::Done { len })
+        })
+        .unwrap();
+    drop(block);
+
+    if Command::new("qemu-img")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let check = Command::new("qemu-img")
+            .args(["check", "--output=json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let check_out = String::from_utf8_lossy(&check.stdout);
+        assert!(check.status.success(), "{check_out}");
+        assert!(
+            check_out.contains("\"check-errors\": 0")
+                && !check_out.contains("\"corruptions\"")
+                && !check_out.contains("\"leaks\""),
+            "unexpected qemu-img check output: {check_out}"
+        );
+    }
+}
