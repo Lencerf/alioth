@@ -200,16 +200,49 @@ fn test_cmpr_desc_offset_size(#[case] desc: Qcow2CmprDesc, #[case] offset: u64, 
 }
 
 #[test]
-fn test_table_cache_lru_eviction() {
+fn test_table_cache_lru_eviction_and_writeback() {
     let mut cache = TableCache::new(2);
-    cache.insert(10, "a");
-    cache.insert(20, "b");
-    // Touch key 10 so key 20 becomes LRU.
+    let mut evicted = Vec::new();
+    cache
+        .insert_with_evict(10, "a", true, |k, v| {
+            evicted.push((k, *v));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    cache
+        .insert_with_evict(20, "b", true, |k, v| {
+            evicted.push((k, *v));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(cache.dirty_count(), 2);
+
+    // Touch key 10 so key 20 becomes LRU, then insert key 30 -> key 20 is evicted and flushed.
     assert_eq!(cache.get_mut(10), Some(&mut "a"));
-    cache.insert(30, "c");
+    cache
+        .insert_with_evict(30, "c", false, |k, v| {
+            evicted.push((k, *v));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(evicted, vec![(20, "b")]);
+    assert_eq!(cache.dirty_count(), 1);
     assert_eq!(cache.get_mut(20), None);
     assert_eq!(cache.get_mut(10), Some(&mut "a"));
     assert_eq!(cache.get_mut(30), Some(&mut "c"));
+
+    // Mark key 30 dirty and flush_dirty writes both dirty keys in sorted order.
+    cache.mark_dirty(30);
+    assert_eq!(cache.dirty_count(), 2);
+    let mut flushed = Vec::new();
+    cache
+        .flush_dirty(|k, v| {
+            flushed.push((k, *v));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(flushed, vec![(10, "a"), (30, "c")]);
+    assert_eq!(cache.dirty_count(), 0);
 }
 
 #[rstest]
@@ -1123,5 +1156,64 @@ fn test_vectored_io_and_contiguous_extent_mapping() {
         fs::write(&expected_raw, &truth).unwrap();
         assert_qemu_img_check_clean(&overlay_path);
         assert_qemu_img_compare_equal(&overlay_path, &expected_raw);
+    }
+}
+
+#[test]
+fn test_metadata_writeback_cache_eviction_and_drop() {
+    // 512-byte clusters -> 64 L2 entries per L2 table.
+    // Writing across 70 distinct L2 tables (70 * 64 = 4480 guest clusters) forces dirty L2
+    // eviction (capacity 64) and dirty refcount block eviction (capacity 16, 256 clusters/block
+    // with refcount_order=4 -> >17 refcount blocks!).
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wb_evict.qcow2");
+    let cluster_bits = 9;
+    let cluster_size = 1u64 << cluster_bits;
+    let l2_entries = cluster_size / 8;
+    let num_l2_tables = 70u64;
+    let virtual_size = num_l2_tables * l2_entries * cluster_size;
+    create_empty_qcow2(&path, 3, cluster_bits, 4, virtual_size, None);
+
+    let mut written_clusters = Vec::new();
+    {
+        let mut img = Qcow2::open(&path, false).unwrap();
+        // Write 1 cluster in each of 70 L2 tables, plus 20 clusters spaced across refcount blocks.
+        for l1_idx in 0..num_l2_tables {
+            let guest_cluster = l1_idx * l2_entries + (l1_idx % 7);
+            let mut data = [0u8; 512];
+            data[..8].copy_from_slice(&guest_cluster.to_le_bytes());
+            data[504..512].copy_from_slice(&(!guest_cluster).to_le_bytes());
+            img.write_at(&data, guest_cluster * cluster_size).unwrap();
+            written_clusters.push((guest_cluster, data));
+        }
+        // Dirty metadata must be buffered in writeback caches before flush.
+        assert!(img.inner.l2_cache.dirty_count() > 0);
+        assert!(img.refcounts.as_ref().unwrap().dirty_block_count() > 0);
+
+        // Flush metadata clears dirty counts.
+        img.flush_metadata().unwrap();
+        assert_eq!(img.inner.l2_cache.dirty_count(), 0);
+        assert_eq!(img.refcounts.as_ref().unwrap().dirty_block_count(), 0);
+
+        // Write one more cluster and drop WITHOUT calling flush() -> Drop must persist metadata.
+        let extra_cluster = 5;
+        let extra_data = [0xabu8; 512];
+        img.write_at(&extra_data, extra_cluster * cluster_size)
+            .unwrap();
+        assert!(img.inner.l2_cache.dirty_count() > 0);
+        written_clusters.push((extra_cluster, extra_data));
+    }
+
+    // Reopen readonly and verify all written clusters (including evicted + drop-flushed ones).
+    let mut img = Qcow2::open(&path, true).unwrap();
+    let mut buf = [0u8; 512];
+    for (guest_cluster, expected) in &written_clusters {
+        img.read_at(&mut buf, guest_cluster * cluster_size).unwrap();
+        assert_eq!(&buf, expected);
+    }
+    drop(img);
+
+    if has_qemu_img() {
+        assert_qemu_img_check_clean(&path);
     }
 }

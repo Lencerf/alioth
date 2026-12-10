@@ -122,13 +122,27 @@ impl RefcountTable {
         self.table_clusters
     }
 
+    #[cfg(test)]
+    pub(super) fn dirty_block_count(&self) -> usize {
+        self.cache.dirty_count()
+    }
+
+    pub(super) fn flush(&mut self, file: &File) -> io::Result<()> {
+        self.cache
+            .flush_dirty(|off, buf| file.write_all_at(buf, off))
+    }
+
     fn load_block(&mut self, file: &File, rb_offset: u64) -> io::Result<&mut [u8]> {
         let cluster_size = self.cluster_size as usize;
-        let block = self.cache.get_or_load(rb_offset, || {
-            let mut buf = vec![0u8; cluster_size].into_boxed_slice();
-            blk::read_at_zero_eof(file, &mut buf, rb_offset)?;
-            Ok::<_, io::Error>(buf)
-        })?;
+        let block = self.cache.get_or_load(
+            rb_offset,
+            || {
+                let mut buf = vec![0u8; cluster_size].into_boxed_slice();
+                blk::read_at_zero_eof(file, &mut buf, rb_offset)?;
+                Ok::<_, io::Error>(buf)
+            },
+            |evict_off, evict_buf| file.write_all_at(evict_buf, evict_off),
+        )?;
         Ok(block.as_mut())
     }
 
@@ -146,8 +160,8 @@ impl RefcountTable {
         Ok(read_entry(block, rb_idx, order))
     }
 
-    /// Adjusts the reference count of `cluster_index` by `delta` and persists
-    /// the modified refcount block entry to disk.
+    /// Adjusts the reference count of `cluster_index` by `delta` in the
+    /// writeback refcount block cache.
     pub(super) fn update_refcount(
         &mut self,
         file: &File,
@@ -192,19 +206,16 @@ impl RefcountTable {
             };
             diff
         };
-        let (byte_off, byte_len) = write_entry(block, rb_idx, order, new_rc);
-        file.write_all_at(
-            &block[byte_off..byte_off + byte_len],
-            rb_offset + byte_off as u64,
-        )?;
+        write_entry(block, rb_idx, order, new_rc);
+        self.cache.mark_dirty(rb_offset);
         if new_rc == 0 && cluster_index > 0 && cluster_index < self.free_cluster_index {
             self.free_cluster_index = cluster_index;
         }
         Ok(new_rc)
     }
 
-    /// Allocates a single free host cluster, sets its refcount to 1 on disk,
-    /// and returns its cluster-aligned host byte offset.
+    /// Allocates a single free host cluster, sets its refcount to 1 in the
+    /// writeback refcount block cache, and returns its host byte offset.
     pub(super) fn alloc_cluster(&mut self, file: &File) -> io::Result<u64> {
         let mut c = self.free_cluster_index.max(1);
         loop {
@@ -242,11 +253,8 @@ impl RefcountTable {
                 if alloc_off >= QCOW2_MAX_HOST_OFFSET {
                     return Err(io::Error::other("qcow2 image exceeded maximum host offset"));
                 }
-                let (byte_off, byte_len) = write_entry(block, free_idx, order, 1);
-                file.write_all_at(
-                    &block[byte_off..byte_off + byte_len],
-                    rb_offset + byte_off as u64,
-                )?;
+                write_entry(block, free_idx, order, 1);
+                self.cache.mark_dirty(rb_offset);
                 self.free_cluster_index = alloc_c + 1;
                 return Ok(alloc_off);
             }
@@ -283,7 +291,10 @@ impl RefcountTable {
             1,
         );
         file.write_all_at(&block, rb_offset)?;
-        self.cache.insert(rb_offset, block);
+        self.cache
+            .insert_with_evict(rb_offset, block, false, |evict_off, evict_buf| {
+                file.write_all_at(evict_buf, evict_off)
+            })?;
 
         self.table[rt_idx] = rb_offset;
         let entry = Bu64::from(rb_offset);
@@ -298,6 +309,7 @@ impl RefcountTable {
     /// Relocates and expands the refcount table so it covers at least
     /// `required_rt_idx`, freeing the old refcount table clusters afterward.
     fn grow_table(&mut self, file: &File, required_rt_idx: usize) -> io::Result<()> {
+        self.flush(file)?;
         let entries_per_cluster = (self.cluster_size / size_of::<Bu64>() as u64) as usize;
         let old_rt_entries = self.table.len();
         let old_rt_offset = self.table_offset;
@@ -361,7 +373,10 @@ impl RefcountTable {
                 );
             }
             file.write_all_at(&block, rb_offset)?;
-            self.cache.insert(rb_offset, block);
+            self.cache
+                .insert_with_evict(rb_offset, block, false, |evict_off, evict_buf| {
+                    file.write_all_at(evict_buf, evict_off)
+                })?;
         }
 
         // Write the new refcount table contiguously starting at `first_free_cluster`.

@@ -90,6 +90,14 @@ pub struct Qcow2 {
     refcounts: Option<RefcountTable>,
 }
 
+impl Drop for Qcow2 {
+    fn drop(&mut self) {
+        if let Err(e) = self.flush_metadata() {
+            log::error!("qcow2: failed to flush metadata on drop: {e}");
+        }
+    }
+}
+
 impl Debug for Qcow2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Qcow2")
@@ -347,13 +355,15 @@ impl Qcow2 {
         len: usize,
         write: bool,
     ) -> io::Result<Option<u64>> {
-        self.inner.map_contiguous_extent(guest_offset, len, write)
+        self.inner
+            .map_contiguous_extent(self.refcounts.as_mut(), guest_offset, len, write)
     }
 
     /// Reads into scatter-gather buffers `bufs` at guest `offset`, zero-padding
     /// an unaligned trailing sector past `virtual_size`.
     pub fn read_vectored_at(&mut self, bufs: &mut [IoSliceMut<'_>], offset: u64) -> io::Result<()> {
-        self.inner.read_vectored_at(bufs, offset)
+        self.inner
+            .read_vectored_at(self.refcounts.as_mut(), bufs, offset)
     }
 
     fn read_vectored_bytes(
@@ -363,7 +373,8 @@ impl Qcow2 {
         remaining: usize,
         cur: u64,
     ) -> io::Result<()> {
-        self.inner.read_vectored_bytes(bufs, cursor, remaining, cur)
+        self.inner
+            .read_vectored_bytes(self.refcounts.as_mut(), bufs, cursor, remaining, cur)
     }
 
     /// Writes from scatter-gather buffers `bufs` at guest `offset`.
@@ -384,7 +395,18 @@ impl Qcow2 {
         self.write_vectored_at(&[IoSlice::new(src)], cur)
     }
 
+    /// Persists all dirty cached refcount blocks and L2 tables to the host file,
+    /// writing refcount blocks before L2 tables so on-disk L2 entries never
+    /// point to clusters with zero on-disk refcount.
+    pub fn flush_metadata(&mut self) -> io::Result<()> {
+        let Some(refcounts) = self.refcounts.as_mut() else {
+            return Ok(());
+        };
+        self.inner.flush_metadata(refcounts)
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
+        self.flush_metadata()?;
         self.inner.file.sync_data()
     }
 }
@@ -392,6 +414,7 @@ impl Qcow2 {
 impl Qcow2Inner {
     fn map_contiguous_extent(
         &mut self,
+        mut refcounts: Option<&mut RefcountTable>,
         guest_offset: u64,
         len: usize,
         write: bool,
@@ -407,13 +430,15 @@ impl Qcow2Inner {
         }
         let first_cluster = guest_offset >> self.cluster_bits;
         let last_cluster = (end - 1) >> self.cluster_bits;
-        let Some(base_cluster_offset) = self.direct_cluster_offset(first_cluster, write)? else {
+        let Some(base_cluster_offset) =
+            self.direct_cluster_offset(refcounts.as_deref_mut(), first_cluster, write)?
+        else {
             return Ok(None);
         };
         let mut expected = base_cluster_offset;
         for guest_cluster in (first_cluster + 1)..=last_cluster {
             expected += self.cluster_size;
-            match self.direct_cluster_offset(guest_cluster, write)? {
+            match self.direct_cluster_offset(refcounts.as_deref_mut(), guest_cluster, write)? {
                 Some(off) if off == expected => {}
                 _ => return Ok(None),
             }
@@ -427,6 +452,7 @@ impl Qcow2Inner {
     /// non-zero allocated cluster (and uniquely owned `rc1 == 1` if `write`).
     fn direct_cluster_offset(
         &mut self,
+        refcounts: Option<&mut RefcountTable>,
         guest_cluster: u64,
         write: bool,
     ) -> io::Result<Option<u64>> {
@@ -437,7 +463,7 @@ impl Qcow2Inner {
         if l2_offset == 0 {
             return Ok(None);
         }
-        let l2_entry = Qcow2L2(self.read_l2_entry(l2_offset, l2_idx)?);
+        let l2_entry = Qcow2L2(self.read_l2_entry(refcounts, l2_offset, l2_idx)?);
         if l2_entry.compressed() {
             return Ok(None);
         }
@@ -461,7 +487,12 @@ impl Qcow2Inner {
         Ok(Some(cluster_offset))
     }
 
-    fn read_vectored_at(&mut self, bufs: &mut [IoSliceMut<'_>], offset: u64) -> io::Result<()> {
+    fn read_vectored_at(
+        &mut self,
+        refcounts: Option<&mut RefcountTable>,
+        bufs: &mut [IoSliceMut<'_>],
+        offset: u64,
+    ) -> io::Result<()> {
         let total_len = bufs
             .iter()
             .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
@@ -477,7 +508,7 @@ impl Qcow2Inner {
             return Err(ErrorKind::UnexpectedEof.into());
         }
         let mut cursor = BufCursor::default();
-        self.read_vectored_bytes(bufs, &mut cursor, avail, offset)?;
+        self.read_vectored_bytes(refcounts, bufs, &mut cursor, avail, offset)?;
         if avail < total_len {
             cursor.fill_zero(bufs, total_len - avail);
         }
@@ -486,6 +517,7 @@ impl Qcow2Inner {
 
     fn read_vectored_bytes(
         &mut self,
+        mut refcounts: Option<&mut RefcountTable>,
         bufs: &mut [IoSliceMut<'_>],
         cursor: &mut BufCursor,
         mut remaining: usize,
@@ -508,7 +540,8 @@ impl Qcow2Inner {
                 continue;
             }
 
-            let l2_entry = Qcow2L2(self.read_l2_entry(l2_offset, l2_idx)?);
+            let l2_entry =
+                Qcow2L2(self.read_l2_entry(refcounts.as_deref_mut(), l2_offset, l2_idx)?);
             if l2_entry.compressed() {
                 self.decompress_cluster(Qcow2CmprDesc(l2_entry.desc()))?;
                 cursor.copy_from_slice(bufs, &self.cluster_buf[in_cluster..in_cluster + chunk_len]);
@@ -541,7 +574,11 @@ impl Qcow2Inner {
                 let mut next_cluster = guest_cluster + 1;
                 let mut expected_host = cluster_offset + self.cluster_size;
                 while run_len < remaining {
-                    match self.direct_cluster_offset(next_cluster, false)? {
+                    match self.direct_cluster_offset(
+                        refcounts.as_deref_mut(),
+                        next_cluster,
+                        false,
+                    )? {
                         Some(off) if off == expected_host => {
                             let add = (remaining - run_len).min(self.cluster_size as usize);
                             run_len += add;
@@ -593,13 +630,15 @@ impl Qcow2Inner {
             let chunk_len = remaining.min(self.cluster_size as usize - in_cluster);
 
             // Fast path: coalesce physically contiguous already-allocated rc1=1 clusters.
-            if let Some(cluster_offset) = self.direct_cluster_offset(guest_cluster, true)? {
+            if let Some(cluster_offset) =
+                self.direct_cluster_offset(Some(refcounts), guest_cluster, true)?
+            {
                 let host_start = cluster_offset + in_cluster as u64;
                 let mut run_len = chunk_len;
                 let mut next_cluster = guest_cluster + 1;
                 let mut expected_host = cluster_offset + self.cluster_size;
                 while run_len < remaining {
-                    match self.direct_cluster_offset(next_cluster, true)? {
+                    match self.direct_cluster_offset(Some(refcounts), next_cluster, true)? {
                         Some(off) if off == expected_host => {
                             let add = (remaining - run_len).min(self.cluster_size as usize);
                             run_len += add;
@@ -618,7 +657,7 @@ impl Qcow2Inner {
             let l1_idx = (guest_cluster / self.l2_entries) as usize;
             let l2_idx = (guest_cluster % self.l2_entries) as usize;
             let l2_offset = self.ensure_l2_table(refcounts, l1_idx)?;
-            let old_l2 = Qcow2L2(self.read_l2_entry(l2_offset, l2_idx)?);
+            let old_l2 = Qcow2L2(self.read_l2_entry(Some(refcounts), l2_offset, l2_idx)?);
             self.write_cluster_chunk_vectored(
                 refcounts,
                 l2_offset,
@@ -635,6 +674,13 @@ impl Qcow2Inner {
             remaining -= chunk_len;
         }
         Ok(())
+    }
+
+    fn flush_metadata(&mut self, refcounts: &mut RefcountTable) -> io::Result<()> {
+        refcounts.flush(&self.file)?;
+        let file = &self.file;
+        self.l2_cache
+            .flush_dirty(|off, table| file.write_all_at(table.as_bytes(), off))
     }
 
     fn read_backing_vectored(
@@ -661,26 +707,49 @@ impl Qcow2Inner {
         Ok(())
     }
 
-    fn read_l2_entry(&mut self, l2_offset: u64, l2_idx: usize) -> io::Result<u64> {
+    fn load_l2_table(
+        &mut self,
+        refcounts: Option<&mut RefcountTable>,
+        l2_offset: u64,
+    ) -> io::Result<&mut Box<[Bu64]>> {
         let l2_entries = self.l2_entries as usize;
         let file = &self.file;
-        let table = self.l2_cache.get_or_load(l2_offset, || {
-            let mut buf = vec![Bu64::new_zeroed(); l2_entries].into_boxed_slice();
-            blk::read_at_zero_eof(file, buf.as_mut_bytes(), l2_offset)?;
-            Ok::<_, io::Error>(buf)
-        })?;
+        self.l2_cache.get_or_load(
+            l2_offset,
+            || {
+                let mut buf = vec![Bu64::new_zeroed(); l2_entries].into_boxed_slice();
+                blk::read_at_zero_eof(file, buf.as_mut_bytes(), l2_offset)?;
+                Ok::<_, io::Error>(buf)
+            },
+            |evict_off, evict_table| {
+                if let Some(rc) = refcounts {
+                    rc.flush(file)?;
+                }
+                file.write_all_at(evict_table.as_bytes(), evict_off)
+            },
+        )
+    }
+
+    fn read_l2_entry(
+        &mut self,
+        refcounts: Option<&mut RefcountTable>,
+        l2_offset: u64,
+        l2_idx: usize,
+    ) -> io::Result<u64> {
+        let table = self.load_l2_table(refcounts, l2_offset)?;
         Ok(table[l2_idx].to_ne())
     }
 
-    fn write_l2_entry(&mut self, l2_offset: u64, l2_idx: usize, val: u64) -> io::Result<()> {
-        let raw = Bu64::from(val);
-        self.file.write_all_at(
-            raw.as_bytes(),
-            l2_offset + l2_idx as u64 * size_of::<Bu64>() as u64,
-        )?;
-        if let Some(table) = self.l2_cache.get_mut(l2_offset) {
-            table[l2_idx] = raw;
-        }
+    fn write_l2_entry(
+        &mut self,
+        refcounts: &mut RefcountTable,
+        l2_offset: u64,
+        l2_idx: usize,
+        val: u64,
+    ) -> io::Result<()> {
+        let table = self.load_l2_table(Some(refcounts), l2_offset)?;
+        table[l2_idx] = Bu64::from(val);
+        self.l2_cache.mark_dirty(l2_offset);
         Ok(())
     }
 
@@ -715,9 +784,17 @@ impl Qcow2Inner {
         }
 
         let new_l2_offset = refcounts.alloc_cluster(&self.file)?;
+        // Persist refcount update for the new L2 cluster before L1 points to it.
+        refcounts.flush(&self.file)?;
         let zeroed = vec![Bu64::new_zeroed(); self.l2_entries as usize].into_boxed_slice();
         self.file.write_all_at(zeroed.as_bytes(), new_l2_offset)?;
-        self.l2_cache.insert(new_l2_offset, zeroed);
+        let file = &self.file;
+        self.l2_cache.insert_with_evict(
+            new_l2_offset,
+            zeroed,
+            false,
+            |evict_off, evict_table| file.write_all_at(evict_table.as_bytes(), evict_off),
+        )?;
 
         let new_l1 = new_l2_offset | QCOW2_OFLAG_COPIED;
         let raw = Bu64::from(new_l1);
@@ -783,13 +860,19 @@ impl Qcow2Inner {
                             self.file.write_all_at(&self.cluster_buf, old_offset)?;
                         }
                         return self.write_l2_entry(
+                            refcounts,
                             l2_offset,
                             l2_idx,
                             old_offset | QCOW2_OFLAG_COPIED,
                         );
                     }
                     if !old_l2.rc1() {
-                        self.write_l2_entry(l2_offset, l2_idx, old_offset | QCOW2_OFLAG_COPIED)?;
+                        self.write_l2_entry(
+                            refcounts,
+                            l2_offset,
+                            l2_idx,
+                            old_offset | QCOW2_OFLAG_COPIED,
+                        )?;
                     }
                     return blk::pwritev_all_cursor(
                         &self.file,
@@ -816,7 +899,12 @@ impl Qcow2Inner {
         } else {
             self.file.write_all_at(&self.cluster_buf, new_offset)?;
         }
-        self.write_l2_entry(l2_offset, l2_idx, new_offset | QCOW2_OFLAG_COPIED)?;
+        self.write_l2_entry(
+            refcounts,
+            l2_offset,
+            l2_idx,
+            new_offset | QCOW2_OFLAG_COPIED,
+        )?;
         self.release_old_cluster(refcounts, old_l2)
     }
 

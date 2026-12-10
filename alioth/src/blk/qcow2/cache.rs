@@ -14,11 +14,19 @@
 
 use std::collections::HashMap;
 
-/// Bounded LRU cache keyed by host cluster offset.
+#[derive(Debug)]
+struct CacheEntry<V> {
+    stamp: u64,
+    dirty: bool,
+    val: V,
+}
+
+/// Bounded writeback LRU cache keyed by host cluster offset.
 #[derive(Debug)]
 pub(super) struct TableCache<V> {
-    entries: HashMap<u64, (u64, V)>,
+    entries: HashMap<u64, CacheEntry<V>>,
     capacity: usize,
+    dirty_count: usize,
     clock: u64,
 }
 
@@ -28,6 +36,7 @@ impl<V> TableCache<V> {
         Self {
             entries: HashMap::with_capacity(capacity),
             capacity,
+            dirty_count: 0,
             clock: 0,
         }
     }
@@ -37,42 +46,104 @@ impl<V> TableCache<V> {
         self.clock
     }
 
-    pub(super) fn get_mut(&mut self, key: u64) -> Option<&mut V> {
-        let now = self.tick();
-        let (stamp, val) = self.entries.get_mut(&key)?;
-        *stamp = now;
-        Some(val)
+    #[cfg(test)]
+    pub(super) fn dirty_count(&self) -> usize {
+        self.dirty_count
     }
 
-    pub(super) fn insert(&mut self, key: u64, val: V) -> &mut V {
+    pub(super) fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+        let now = self.tick();
+        let entry = self.entries.get_mut(&key)?;
+        entry.stamp = now;
+        Some(&mut entry.val)
+    }
+
+    pub(super) fn mark_dirty(&mut self, key: u64) {
+        if let Some(entry) = self.entries.get_mut(&key)
+            && !entry.dirty
+        {
+            entry.dirty = true;
+            self.dirty_count += 1;
+        }
+    }
+
+    pub(super) fn insert_with_evict<E>(
+        &mut self,
+        key: u64,
+        val: V,
+        dirty: bool,
+        on_evict: impl FnOnce(u64, &V) -> Result<(), E>,
+    ) -> Result<&mut V, E> {
         if !self.entries.contains_key(&key)
             && self.entries.len() >= self.capacity
             && let Some(&lru_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (stamp, _))| *stamp)
+                .min_by_key(|(_, e)| e.stamp)
                 .map(|(k, _)| k)
         {
-            self.entries.remove(&lru_key);
+            if self.entries[&lru_key].dirty {
+                on_evict(lru_key, &self.entries[&lru_key].val)?;
+            }
+            if let Some(evicted) = self.entries.remove(&lru_key)
+                && evicted.dirty
+            {
+                self.dirty_count -= 1;
+            }
+        }
+        if let Some(existing) = self.entries.get(&key)
+            && existing.dirty
+        {
+            self.dirty_count -= 1;
+        }
+        if dirty {
+            self.dirty_count += 1;
         }
         let now = self.tick();
-        &mut self
+        Ok(&mut self
             .entries
             .entry(key)
-            .insert_entry((now, val))
+            .insert_entry(CacheEntry {
+                stamp: now,
+                dirty,
+                val,
+            })
             .into_mut()
-            .1
+            .val)
     }
 
     pub(super) fn get_or_load<E>(
         &mut self,
         key: u64,
         load: impl FnOnce() -> Result<V, E>,
+        on_evict: impl FnOnce(u64, &V) -> Result<(), E>,
     ) -> Result<&mut V, E> {
         if self.entries.contains_key(&key) {
             return Ok(self.get_mut(key).unwrap());
         }
         let val = load()?;
-        Ok(self.insert(key, val))
+        self.insert_with_evict(key, val, false, on_evict)
+    }
+
+    pub(super) fn flush_dirty<E>(
+        &mut self,
+        mut write: impl FnMut(u64, &V) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.dirty_count == 0 {
+            return Ok(());
+        }
+        let mut keys: Vec<u64> = self
+            .entries
+            .iter()
+            .filter_map(|(&k, e)| e.dirty.then_some(k))
+            .collect();
+        keys.sort_unstable();
+        for key in keys {
+            let entry = self.entries.get_mut(&key).unwrap();
+            write(key, &entry.val)?;
+            entry.dirty = false;
+            self.dirty_count -= 1;
+        }
+        Ok(())
     }
 }

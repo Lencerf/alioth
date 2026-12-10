@@ -462,7 +462,13 @@ impl Virtio for Block {
 }
 
 impl VirtioMio for Block {
-    fn reset(&mut self, _registry: &Registry) {}
+    fn reset(&mut self, _registry: &Registry) {
+        if let BlkBackend::Qcow2(img) = &mut self.disk
+            && let Err(e) = img.flush_metadata()
+        {
+            log::error!("{}: flush metadata on reset: {e}", self.name);
+        }
+    }
 
     fn activate<Q, S>(
         &mut self,
@@ -563,6 +569,11 @@ impl VirtioIoUring for Block {
 
     fn reset(&mut self) {
         self.uring.qcow2_in_flight.clear();
+        if let BlkBackend::Qcow2(img) = &mut self.disk
+            && let Err(e) = img.flush_metadata()
+        {
+            log::error!("{}: flush metadata on reset: {e}", self.name);
+        }
     }
 
     fn handle_desc(&mut self, _q_index: u16, chain: &mut DescChain) -> Result<BufferAction> {
@@ -659,10 +670,15 @@ impl VirtioIoUring for Block {
                     Ok(BufferAction::Written(1))
                 }
             },
-            (BlkBackend::Qcow2(img), BlkRequest::Flush { .. }) => {
+            (BlkBackend::Qcow2(img), BlkRequest::Flush { status }) => {
                 // Ensure all previously submitted writes finish before flushing.
                 if !self.uring.qcow2_in_flight.is_empty() {
                     return Ok(BufferAction::Break);
+                }
+                if let Err(e) = img.flush_metadata() {
+                    log::error!("{}: flush metadata: {e}", self.name);
+                    *status = Status::IOERR.into();
+                    return Ok(BufferAction::Written(1));
                 }
                 let fd = Fd(img.file().as_raw_fd());
                 let flush = opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build();
