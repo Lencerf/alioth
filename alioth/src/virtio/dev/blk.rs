@@ -526,42 +526,19 @@ impl Virtio for Block {
             WorkerApi::Mio => Mio::spawn_worker(self, param),
         }
     }
+
+    fn adaptive_poll(&self) -> bool {
+        true
+    }
 }
 
-impl VirtioMio for Block {
-    fn reset(&mut self, _registry: &Registry) {
-        if let BlkBackend::Qcow2(img) = &mut self.disk
-            && let Err(e) = img.flush_metadata()
-        {
-            log::error!("{}: flush metadata on reset: {e}", self.name);
-        }
-    }
-
-    fn activate<Q, S>(
+impl Block {
+    fn handle_queue_mio<Q, S>(
         &mut self,
-        _feature: u128,
-        _active_mio: &mut ActiveMio<'_, Q, S>,
+        index: u16,
+        active_mio: &mut ActiveMio<'_, Q, S>,
+        polled: bool,
     ) -> Result<()>
-    where
-        Q: VirtQueue,
-        S: IrqSender,
-    {
-        Ok(())
-    }
-
-    fn handle_event<'a, Q, S>(
-        &mut self,
-        _event: &Event,
-        _active_mio: &mut ActiveMio<'_, Q, S>,
-    ) -> Result<()>
-    where
-        Q: VirtQueue,
-        S: IrqSender,
-    {
-        Ok(())
-    }
-
-    fn handle_queue<Q, S>(&mut self, index: u16, active_mio: &mut ActiveMio<'_, Q, S>) -> Result<()>
     where
         Q: VirtQueue,
         S: IrqSender,
@@ -570,7 +547,7 @@ impl VirtioMio for Block {
             log::error!("{}: invalid queue index {index}", self.name);
             return Ok(());
         };
-        queue.handle_desc(index, active_mio.irq_sender, |chain| {
+        let handle = |chain: &mut DescChain| {
             let written_len = match Block::handle_desc(self, chain) {
                 Err(e) => {
                     log::error!("{}: handle descriptor: {e}", self.name);
@@ -671,7 +648,66 @@ impl VirtioMio for Block {
                 }
             };
             Ok(QStatus::Done { len: written_len })
-        })
+        };
+        if polled {
+            queue.handle_desc_polled(index, active_mio.irq_sender, handle)
+        } else {
+            queue.handle_desc(index, active_mio.irq_sender, handle)
+        }
+    }
+}
+
+impl VirtioMio for Block {
+    fn reset(&mut self, _registry: &Registry) {
+        if let BlkBackend::Qcow2(img) = &mut self.disk
+            && let Err(e) = img.flush_metadata()
+        {
+            log::error!("{}: flush metadata on reset: {e}", self.name);
+        }
+    }
+
+    fn activate<Q, S>(
+        &mut self,
+        _feature: u128,
+        _active_mio: &mut ActiveMio<'_, Q, S>,
+    ) -> Result<()>
+    where
+        Q: VirtQueue,
+        S: IrqSender,
+    {
+        Ok(())
+    }
+
+    fn handle_event<'a, Q, S>(
+        &mut self,
+        _event: &Event,
+        _active_mio: &mut ActiveMio<'_, Q, S>,
+    ) -> Result<()>
+    where
+        Q: VirtQueue,
+        S: IrqSender,
+    {
+        Ok(())
+    }
+
+    fn handle_queue<Q, S>(&mut self, index: u16, active_mio: &mut ActiveMio<'_, Q, S>) -> Result<()>
+    where
+        Q: VirtQueue,
+        S: IrqSender,
+    {
+        self.handle_queue_mio(index, active_mio, false)
+    }
+
+    fn handle_queue_polled<Q, S>(
+        &mut self,
+        index: u16,
+        active_mio: &mut ActiveMio<'_, Q, S>,
+    ) -> Result<()>
+    where
+        Q: VirtQueue,
+        S: IrqSender,
+    {
+        self.handle_queue_mio(index, active_mio, true)
     }
 }
 
