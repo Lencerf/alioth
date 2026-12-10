@@ -16,11 +16,14 @@
 pub mod qcow2;
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::ops::Deref;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+use libc::{iovec, off_t};
 use serde::Deserialize;
 use serde_aco::Help;
 use snafu::{ResultExt, Snafu};
@@ -170,6 +173,296 @@ pub(crate) fn read_exact_zero_tail(
                 return Ok(());
             }
             Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Maximum number of `iovec` entries passed to a single `preadv`/`pwritev` call.
+pub(crate) const MAX_IOV: usize = 256;
+
+/// Tracks a byte position across a scatter-gather slice array (`IoSlice` / `IoSliceMut`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BufCursor {
+    pub idx: usize,
+    pub off: usize,
+}
+
+impl BufCursor {
+    fn skip_empty_read(&mut self, bufs: &[IoSlice<'_>]) {
+        while self.idx < bufs.len() && self.off >= bufs[self.idx].len() {
+            self.idx += 1;
+            self.off = 0;
+        }
+    }
+
+    fn skip_empty_mut(&mut self, bufs: &[IoSliceMut<'_>]) {
+        while self.idx < bufs.len() && self.off >= bufs[self.idx].len() {
+            self.idx += 1;
+            self.off = 0;
+        }
+    }
+
+    pub(crate) fn advance_read(&mut self, bufs: &[IoSlice<'_>], mut n: usize) {
+        while n > 0 && self.idx < bufs.len() {
+            let rem = bufs[self.idx].len() - self.off;
+            if n < rem {
+                self.off += n;
+                return;
+            }
+            n -= rem;
+            self.idx += 1;
+            self.off = 0;
+        }
+    }
+
+    pub(crate) fn advance_mut(&mut self, bufs: &[IoSliceMut<'_>], mut n: usize) {
+        while n > 0 && self.idx < bufs.len() {
+            let rem = bufs[self.idx].len() - self.off;
+            if n < rem {
+                self.off += n;
+                return;
+            }
+            n -= rem;
+            self.idx += 1;
+            self.off = 0;
+        }
+    }
+
+    pub(crate) fn fill_zero(&mut self, bufs: &mut [IoSliceMut<'_>], mut len: usize) {
+        while len > 0 && self.idx < bufs.len() {
+            let slice = &mut bufs[self.idx][self.off..];
+            let take = len.min(slice.len());
+            slice[..take].fill(0);
+            len -= take;
+            if take == slice.len() {
+                self.idx += 1;
+                self.off = 0;
+            } else {
+                self.off += take;
+            }
+        }
+    }
+
+    pub(crate) fn copy_from_slice(&mut self, bufs: &mut [IoSliceMut<'_>], mut src: &[u8]) {
+        while !src.is_empty() && self.idx < bufs.len() {
+            let slice = &mut bufs[self.idx][self.off..];
+            let take = src.len().min(slice.len());
+            slice[..take].copy_from_slice(&src[..take]);
+            src = &src[take..];
+            if take == slice.len() {
+                self.idx += 1;
+                self.off = 0;
+            } else {
+                self.off += take;
+            }
+        }
+    }
+
+    pub(crate) fn copy_to_slice(&mut self, bufs: &[IoSlice<'_>], mut dst: &mut [u8]) {
+        while !dst.is_empty() && self.idx < bufs.len() {
+            let slice = &bufs[self.idx][self.off..];
+            let take = dst.len().min(slice.len());
+            dst[..take].copy_from_slice(&slice[..take]);
+            dst = &mut dst[take..];
+            if take == slice.len() {
+                self.idx += 1;
+                self.off = 0;
+            } else {
+                self.off += take;
+            }
+        }
+    }
+}
+
+fn collect_iovecs_mut(
+    bufs: &mut [IoSliceMut<'_>],
+    cursor: BufCursor,
+    max_len: usize,
+    iovs: &mut [MaybeUninit<iovec>; MAX_IOV],
+) -> (usize, usize) {
+    let mut count = 0;
+    let mut collected = 0;
+    let mut idx = cursor.idx;
+    let mut off = cursor.off;
+    while collected < max_len && idx < bufs.len() && count < MAX_IOV {
+        let slice = &mut bufs[idx][off..];
+        let take = (max_len - collected).min(slice.len());
+        if take > 0 {
+            iovs[count].write(iovec {
+                iov_base: slice.as_mut_ptr().cast(),
+                iov_len: take,
+            });
+            count += 1;
+            collected += take;
+        }
+        idx += 1;
+        off = 0;
+    }
+    (count, collected)
+}
+
+fn collect_iovecs_ref(
+    bufs: &[IoSlice<'_>],
+    cursor: BufCursor,
+    max_len: usize,
+    iovs: &mut [MaybeUninit<iovec>; MAX_IOV],
+) -> (usize, usize) {
+    let mut count = 0;
+    let mut collected = 0;
+    let mut idx = cursor.idx;
+    let mut off = cursor.off;
+    while collected < max_len && idx < bufs.len() && count < MAX_IOV {
+        let slice = &bufs[idx][off..];
+        let take = (max_len - collected).min(slice.len());
+        if take > 0 {
+            iovs[count].write(iovec {
+                iov_base: slice.as_ptr().cast_mut().cast(),
+                iov_len: take,
+            });
+            count += 1;
+            collected += take;
+        }
+        idx += 1;
+        off = 0;
+    }
+    (count, collected)
+}
+
+fn preadv_once(file: &File, iovs: &[MaybeUninit<iovec>], offset: u64) -> io::Result<usize> {
+    let off = off_t::try_from(offset).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `file` is a valid open descriptor and `iovs` are initialized
+    // `iovec` entries pointing to caller-owned mutable buffers valid for
+    // the duration of the syscall.
+    let ret = unsafe {
+        libc::preadv(
+            file.as_raw_fd(),
+            iovs.as_ptr().cast::<iovec>(),
+            iovs.len() as _,
+            off,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+fn pwritev_once(file: &File, iovs: &[MaybeUninit<iovec>], offset: u64) -> io::Result<usize> {
+    let off = off_t::try_from(offset).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `file` is a valid open descriptor and `iovs` are initialized
+    // `iovec` entries pointing to caller-owned readable buffers valid for
+    // the duration of the syscall.
+    let ret = unsafe {
+        libc::pwritev(
+            file.as_raw_fd(),
+            iovs.as_ptr().cast::<iovec>(),
+            iovs.len() as _,
+            off,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret as usize)
+    }
+}
+
+/// Reads `len` bytes from `file` at `offset` into `bufs` starting at `cursor`,
+/// zero-filling any trailing bytes past EOF, and advances `cursor` by `len`.
+pub(crate) fn preadv_zero_eof_cursor(
+    file: &File,
+    bufs: &mut [IoSliceMut<'_>],
+    cursor: &mut BufCursor,
+    mut len: usize,
+    mut offset: u64,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    cursor.skip_empty_mut(bufs);
+    if cursor.idx < bufs.len() && bufs[cursor.idx].len() - cursor.off >= len {
+        let slice = &mut bufs[cursor.idx][cursor.off..cursor.off + len];
+        read_at_zero_eof(file, slice, offset)?;
+        cursor.advance_mut(bufs, len);
+        return Ok(());
+    }
+    let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
+    while len > 0 {
+        cursor.skip_empty_mut(bufs);
+        let (count, collected) = collect_iovecs_mut(bufs, *cursor, len, &mut iovs);
+        if count == 0 {
+            break;
+        }
+        let res = if count == 1 {
+            let slice = &mut bufs[cursor.idx][cursor.off..cursor.off + collected];
+            file.read_at(slice, offset)
+        } else {
+            preadv_once(file, &iovs[..count], offset)
+        };
+        match res {
+            Ok(0) => {
+                cursor.fill_zero(bufs, len);
+                return Ok(());
+            }
+            Ok(n) => {
+                cursor.advance_mut(bufs, n);
+                len -= n;
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Writes `len` bytes from `bufs` starting at `cursor` to `file` at `offset`,
+/// advancing `cursor` by `len`.
+pub(crate) fn pwritev_all_cursor(
+    file: &File,
+    bufs: &[IoSlice<'_>],
+    cursor: &mut BufCursor,
+    mut len: usize,
+    mut offset: u64,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    cursor.skip_empty_read(bufs);
+    if cursor.idx < bufs.len() && bufs[cursor.idx].len() - cursor.off >= len {
+        let slice = &bufs[cursor.idx][cursor.off..cursor.off + len];
+        file.write_all_at(slice, offset)?;
+        cursor.advance_read(bufs, len);
+        return Ok(());
+    }
+    let mut iovs = [const { MaybeUninit::<iovec>::uninit() }; MAX_IOV];
+    while len > 0 {
+        cursor.skip_empty_read(bufs);
+        let (count, collected) = collect_iovecs_ref(bufs, *cursor, len, &mut iovs);
+        if count == 0 {
+            break;
+        }
+        let res = if count == 1 {
+            let slice = &bufs[cursor.idx][cursor.off..cursor.off + collected];
+            file.write_at(slice, offset)
+        } else {
+            pwritev_once(file, &iovs[..count], offset)
+        };
+        match res {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                cursor.advance_read(bufs, n);
+                len -= n;
+                offset = offset
+                    .checked_add(n as u64)
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }

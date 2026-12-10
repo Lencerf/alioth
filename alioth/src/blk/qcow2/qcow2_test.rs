@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IoSlice, IoSliceMut};
 use std::mem::offset_of;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -528,15 +528,21 @@ fn test_sparse_write_partial_rmw_and_reopen(
         img.write_at(&patch, patch_off).unwrap();
         expected[patch_off as usize..patch_off as usize + patch.len()].copy_from_slice(&patch);
 
-        // `map_single_cluster` succeeds for allocated cluster 4, returns None for unallocated cluster 0 or spanning range.
-        assert!(img.map_single_cluster(0, 512, false).unwrap().is_none());
+        // `map_contiguous_extent` succeeds for allocated cluster 4 and contiguous clusters 3..=4,
+        // and returns None for unallocated cluster 0 or ranges touching unallocated cluster 2.
+        assert!(img.map_contiguous_extent(0, 512, false).unwrap().is_none());
         assert!(
-            img.map_single_cluster(4 * cluster_size, 512, true)
+            img.map_contiguous_extent(4 * cluster_size, 512, true)
                 .unwrap()
                 .is_some()
         );
         assert!(
-            img.map_single_cluster(4 * cluster_size - 256, 512, false)
+            img.map_contiguous_extent(4 * cluster_size - 256, 512, true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            img.map_contiguous_extent(2 * cluster_size - 256, 512, false)
                 .unwrap()
                 .is_none()
         );
@@ -611,9 +617,9 @@ fn test_compressed_cluster_read_and_cow_overwrite() {
     }
 
     let mut img = Qcow2::open(&path, false).unwrap();
-    // Compressed cluster must not take single-cluster direct fast path.
+    // Compressed cluster must not take direct extent fast path.
     assert!(
-        img.map_single_cluster(cluster_size, 512, false)
+        img.map_contiguous_extent(cluster_size, 512, false)
             .unwrap()
             .is_none()
     );
@@ -632,9 +638,9 @@ fn test_compressed_cluster_read_and_cow_overwrite() {
     img.read_at(&mut read_buf, cluster_size).unwrap();
     assert_eq!(read_buf, expected);
 
-    // Now the cluster is standard allocated with rc1=1 -> single-cluster fast path hits!
+    // Now the cluster is standard allocated with rc1=1 -> direct extent fast path hits!
     assert!(
-        img.map_single_cluster(cluster_size, 512, true)
+        img.map_contiguous_extent(cluster_size, 512, true)
             .unwrap()
             .is_some()
     );
@@ -757,7 +763,8 @@ fn test_zero_clusters_and_backing_chain() {
     assert!(c2[512..1024].iter().all(|&b| b == 0x77));
     assert!(c2[1024..].iter().all(|&b| b == 0));
     assert_eq!(
-        top.map_single_cluster(2 * cluster_size, 512, true).unwrap(),
+        top.map_contiguous_extent(2 * cluster_size, 512, true)
+            .unwrap(),
         Some(5 * cluster_size)
     );
 
@@ -963,4 +970,158 @@ fn test_qemu_img_interop_v2_v3_compressed_backing_and_growth() {
     fs::write(&grow_raw, &grow_truth).unwrap();
     assert_qemu_img_check_clean(&grow_qcow2);
     assert_qemu_img_compare_equal(&grow_qcow2, &grow_raw);
+}
+
+#[test]
+fn test_vectored_io_and_contiguous_extent_mapping() {
+    let dir = TempDir::new().unwrap();
+    let cluster_bits = 12; // 4 KiB
+    let cluster_size = 1u64 << cluster_bits;
+    let num_clusters = 8u64;
+    let virtual_size = cluster_size * num_clusters;
+
+    let base_path = dir.path().join("base.raw");
+    let base_data: Vec<u8> = (0..virtual_size as usize)
+        .map(|i| ((i / 256) ^ 0xa5) as u8)
+        .collect();
+    fs::write(&base_path, &base_data).unwrap();
+
+    let overlay_path = dir.path().join("overlay.qcow2");
+    create_empty_qcow2(
+        &overlay_path,
+        3,
+        cluster_bits,
+        4,
+        virtual_size,
+        Some(("base.raw", Some("raw"))),
+    );
+
+    let mut truth = base_data.clone();
+    {
+        let mut img = Qcow2::open(&overlay_path, false).unwrap();
+
+        // Full-cluster scatter-gather write to clusters 1 and 2 (sequential -> contiguous on disk),
+        // including empty slices interspersed to verify BufCursor skips them cleanly.
+        let s0: Vec<u8> = (0..1024).map(|i| (i * 3) as u8).collect();
+        let s1: Vec<u8> = (0..3072).map(|i| (i * 5 + 1) as u8).collect();
+        let s2: Vec<u8> = (0..2048).map(|i| (i * 7 + 2) as u8).collect();
+        let s3: Vec<u8> = (0..2048).map(|i| (i * 11 + 3) as u8).collect();
+        let empty: [u8; 0] = [];
+        let w_slices = [
+            IoSlice::new(&empty),
+            IoSlice::new(&s0),
+            IoSlice::new(&empty),
+            IoSlice::new(&s1),
+            IoSlice::new(&s2),
+            IoSlice::new(&s3),
+            IoSlice::new(&empty),
+        ];
+        img.write_vectored_at(&w_slices, cluster_size).unwrap();
+        let mut off = cluster_size as usize;
+        for part in [&s0[..], &s1[..], &s2[..], &s3[..]] {
+            truth[off..off + part.len()].copy_from_slice(part);
+            off += part.len();
+        }
+
+        // Clusters 1 and 2 were allocated back-to-back -> physically contiguous!
+        let c1_host = img
+            .map_contiguous_extent(cluster_size, cluster_size as usize, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            img.map_contiguous_extent(cluster_size + 512, cluster_size as usize + 1024, true)
+                .unwrap(),
+            Some(c1_host + 512)
+        );
+
+        // Allocate cluster 5 BEFORE cluster 4 so clusters 4 and 5 are fragmented on disk.
+        let c5_patch = [0x55u8; 1024];
+        img.write_at(&c5_patch, 5 * cluster_size + 512).unwrap();
+        truth[(5 * cluster_size + 512) as usize..(5 * cluster_size + 1536) as usize]
+            .copy_from_slice(&c5_patch);
+
+        let c4_patch = [0x44u8; 1024];
+        img.write_at(&c4_patch, 4 * cluster_size + 1024).unwrap();
+        truth[(4 * cluster_size + 1024) as usize..(4 * cluster_size + 2048) as usize]
+            .copy_from_slice(&c4_patch);
+
+        // Individual clusters map cleanly, but spanning fragmented 4 -> 5 returns None.
+        assert!(
+            img.map_contiguous_extent(4 * cluster_size, cluster_size as usize, true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            img.map_contiguous_extent(5 * cluster_size, cluster_size as usize, true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            img.map_contiguous_extent(4 * cluster_size + 2048, cluster_size as usize, false)
+                .unwrap()
+                .is_none()
+        );
+
+        // Vectored partial-RMW overwrite spanning contiguous (1..=2), backing (3),
+        // and fragmented (4..=5) clusters across uneven slices.
+        let p0 = vec![0x91u8; 700];
+        let p1 = vec![0x92u8; 4096];
+        let p2 = vec![0x93u8; 5000];
+        let p3 = vec![0x94u8; 2492]; // total = 12288 (3 clusters) starting mid-cluster 2
+        let span_off = 2 * cluster_size + 2048;
+        img.write_vectored_at(
+            &[
+                IoSlice::new(&p0),
+                IoSlice::new(&empty),
+                IoSlice::new(&p1),
+                IoSlice::new(&p2),
+                IoSlice::new(&p3),
+            ],
+            span_off,
+        )
+        .unwrap();
+        let mut off = span_off as usize;
+        for part in [&p0[..], &p1[..], &p2[..], &p3[..]] {
+            truth[off..off + part.len()].copy_from_slice(part);
+            off += part.len();
+        }
+
+        // Vectored read covering entire image (backing cluster 0, contiguous 1..=2,
+        // newly allocated 3, fragmented 4..=5, backing 6..=7) across irregular slices + empty slices.
+        let mut r0 = vec![0u8; 512];
+        let mut r1 = vec![0u8; 5000];
+        let mut r2 = vec![0u8; 8192];
+        let mut r3 = vec![0u8; 9000];
+        let mut r4 = vec![0u8; virtual_size as usize - (512 + 5000 + 8192 + 9000)];
+        let mut r_empty = [];
+        img.read_vectored_at(
+            &mut [
+                IoSliceMut::new(&mut r_empty),
+                IoSliceMut::new(&mut r0),
+                IoSliceMut::new(&mut r1),
+                IoSliceMut::new(&mut r2),
+                IoSliceMut::new(&mut r3),
+                IoSliceMut::new(&mut r4),
+            ],
+            0,
+        )
+        .unwrap();
+
+        let mut actual = Vec::with_capacity(virtual_size as usize);
+        actual.extend_from_slice(&r0);
+        actual.extend_from_slice(&r1);
+        actual.extend_from_slice(&r2);
+        actual.extend_from_slice(&r3);
+        actual.extend_from_slice(&r4);
+        assert_eq!(actual, truth);
+
+        img.flush().unwrap();
+    }
+
+    if has_qemu_img() {
+        let expected_raw = dir.path().join("expected.raw");
+        fs::write(&expected_raw, &truth).unwrap();
+        assert_qemu_img_check_clean(&overlay_path);
+        assert_qemu_img_compare_equal(&overlay_path, &expected_raw);
+    }
 }
