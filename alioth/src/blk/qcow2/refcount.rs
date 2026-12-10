@@ -39,11 +39,14 @@ pub(super) struct RefcountTable {
     max_refcount: u64,
     cache: TableCache<AlignedBuf>,
     free_cluster_index: u64,
+    virgin_offset: u64,
+    max_allocated_end: u64,
 }
 
 impl RefcountTable {
     pub(super) fn load(
         file: &LockedFile,
+        file_len: u64,
         table_offset: u64,
         table_clusters: u32,
         cluster_bits: u32,
@@ -112,7 +115,25 @@ impl RefcountTable {
             max_refcount,
             cache: TableCache::new(REFCOUNT_BLOCK_CACHE_CAPACITY),
             free_cluster_index: 1,
+            virgin_offset: file_len.next_multiple_of(cluster_size),
+            max_allocated_end: file_len,
         })
+    }
+
+    pub(super) fn max_allocated_end(&self) -> u64 {
+        self.max_allocated_end
+    }
+
+    fn mark_allocated(&mut self, offset: u64, count: u64) -> bool {
+        let is_virgin = offset >= self.virgin_offset;
+        let end = offset.saturating_add(count.saturating_mul(self.cluster_size));
+        if end > self.virgin_offset {
+            self.virgin_offset = end;
+        }
+        if end > self.max_allocated_end {
+            self.max_allocated_end = end;
+        }
+        is_virgin
     }
 
     #[cfg(test)]
@@ -219,6 +240,13 @@ impl RefcountTable {
     /// Allocates a single free host cluster, sets its refcount to 1 in the
     /// writeback refcount block cache, and returns its host byte offset.
     pub(super) fn alloc_cluster(&mut self, file: &LockedFile) -> io::Result<u64> {
+        self.alloc_cluster_checked(file).map(|(off, _)| off)
+    }
+
+    /// Like [`Self::alloc_cluster`], and also returns `true` when the allocated
+    /// cluster lies strictly at or past the high-water virgin offset (never
+    /// previously written in this file).
+    pub(super) fn alloc_cluster_checked(&mut self, file: &LockedFile) -> io::Result<(u64, bool)> {
         let mut c = self.free_cluster_index.max(1);
         loop {
             let Some(host_off) = c.checked_shl(self.cluster_bits) else {
@@ -258,7 +286,8 @@ impl RefcountTable {
                 write_entry(block, free_idx, order, 1);
                 self.cache.mark_dirty(rb_offset);
                 self.free_cluster_index = alloc_c + 1;
-                return Ok(alloc_off);
+                let is_virgin = self.mark_allocated(alloc_off, 1);
+                return Ok((alloc_off, is_virgin));
             }
 
             c = (rt_idx as u64 + 1) * self.rb_entries;
@@ -314,7 +343,9 @@ impl RefcountTable {
         }
         self.cache.mark_dirty(rb_offset);
         self.free_cluster_index = c + count as u64;
-        Ok(Some(c << cluster_bits))
+        let alloc_off = c << cluster_bits;
+        self.mark_allocated(alloc_off, count as u64);
+        Ok(Some(alloc_off))
     }
 
     #[cfg(target_os = "linux")]
@@ -333,7 +364,7 @@ impl RefcountTable {
 
     /// Allocates a new refcount block for `table[rt_idx] == 0` and immediately
     /// allocates one data/metadata cluster from it.
-    fn alloc_in_new_block(&mut self, file: &LockedFile, rt_idx: usize) -> io::Result<u64> {
+    fn alloc_in_new_block(&mut self, file: &LockedFile, rt_idx: usize) -> io::Result<(u64, bool)> {
         let block_start = rt_idx as u64 * self.rb_entries;
         let rb_cluster = block_start.max(1);
         let data_cluster = rb_cluster + 1;
@@ -372,7 +403,9 @@ impl RefcountTable {
             self.table_offset + rt_idx as u64 * size_of::<Bu64>() as u64,
         )?;
         self.free_cluster_index = data_cluster + 1;
-        Ok(data_off)
+        self.mark_allocated(rb_offset, 1);
+        let is_virgin = self.mark_allocated(data_off, 1);
+        Ok((data_off, is_virgin))
     }
 
     /// Relocates and expands the refcount table so it covers at least
@@ -468,6 +501,7 @@ impl RefcountTable {
         self.table_offset = new_rt_offset;
         self.table_clusters = new_rt_clusters as u32;
         self.free_cluster_index = first_free_cluster + total_new_clusters;
+        self.mark_allocated(new_rt_offset, total_new_clusters);
 
         // Release old refcount table clusters so they are not leaked.
         let old_first = old_rt_offset >> self.cluster_bits;

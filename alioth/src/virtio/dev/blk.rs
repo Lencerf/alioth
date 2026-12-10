@@ -238,6 +238,12 @@ enum Qcow2InFlight {
         host_offset: u64,
         total_len: u32,
     },
+    AllocSubClusterDirect {
+        guest_cluster: u64,
+        host_offset: u64,
+        write_offset: u64,
+        total_len: u32,
+    },
     AllocSubCluster {
         guest_cluster: u64,
         host_offset: u64,
@@ -1091,6 +1097,31 @@ impl VirtioIoUring for Block {
                             host_offset,
                         )))
                     }
+                    Ok(Some(AsyncWritePrep::AllocSubClusterDirect {
+                        guest_cluster,
+                        in_cluster,
+                        host_offset,
+                    })) => {
+                        let write_offset = host_offset + in_cluster as u64;
+                        self.uring
+                            .in_flight_allocs
+                            .push((guest_cluster, guest_cluster));
+                        self.uring.qcow2_in_flight.insert(
+                            chain_id,
+                            Qcow2InFlight::AllocSubClusterDirect {
+                                guest_cluster,
+                                host_offset,
+                                write_offset,
+                                total_len: total_len as u32,
+                            },
+                        );
+                        Ok(BufferAction::Sqe(build_write_sqe(
+                            fd,
+                            data,
+                            info,
+                            write_offset,
+                        )))
+                    }
                     Ok(Some(AsyncWritePrep::AllocSubCluster {
                         guest_cluster,
                         in_cluster,
@@ -1268,6 +1299,48 @@ impl VirtioIoUring for Block {
                     {
                         log::error!("{}: queue-{q_index} alloc commit: {e}", self.name);
                         let _ = img.abort_async_alloc(host_offset, count);
+                        *status = Status::IOERR.into();
+                        return Ok(1);
+                    }
+                    *status = Status::OK.into();
+                    Ok(1)
+                }
+                Qcow2InFlight::AllocSubClusterDirect {
+                    guest_cluster,
+                    host_offset,
+                    write_offset,
+                    total_len,
+                } => {
+                    Self::remove_in_flight_alloc(
+                        &mut self.uring.in_flight_allocs,
+                        guest_cluster,
+                        guest_cluster,
+                    );
+                    let Ok(written) = usize::try_from(result) else {
+                        let _ = img.abort_async_alloc(host_offset, 1);
+                        *status = Status::IOERR.into();
+                        return Ok(1);
+                    };
+                    if written < total_len as usize {
+                        let [_, data_out @ ..] = &chain.readable[..] else {
+                            let _ = img.abort_async_alloc(host_offset, 1);
+                            return error::InvalidBuffer.fail();
+                        };
+                        if let Err(e) = blk::write_all_vectored_at(
+                            img.locked_file(),
+                            data_out,
+                            write_offset,
+                            written,
+                        ) {
+                            log::error!("{}: queue-{q_index} sub-cluster write: {e}", self.name);
+                            let _ = img.abort_async_alloc(host_offset, 1);
+                            *status = Status::IOERR.into();
+                            return Ok(1);
+                        }
+                    }
+                    if let Err(e) = img.commit_async_alloc(guest_cluster, 1, host_offset) {
+                        log::error!("{}: queue-{q_index} sub-cluster commit: {e}", self.name);
+                        let _ = img.abort_async_alloc(host_offset, 1);
                         *status = Status::IOERR.into();
                         return Ok(1);
                     }

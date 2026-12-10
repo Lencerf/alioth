@@ -51,6 +51,14 @@ pub enum AsyncWritePrep {
         count: usize,
         host_offset: u64,
     },
+    /// Sub-cluster sparse write into a virgin cluster beyond the original host
+    /// file EOF on a regular file: write only the guest buffers at
+    /// `host_offset + in_cluster` (untouched cluster regions remain sparse holes).
+    AllocSubClusterDirect {
+        guest_cluster: u64,
+        in_cluster: usize,
+        host_offset: u64,
+    },
     /// Sub-cluster sparse write into a single unallocated/plain-zero cluster
     /// on a standalone image (no backing file) that requires full-cluster zeroing.
     AllocSubCluster {
@@ -91,6 +99,7 @@ impl Backing {
 
 struct Qcow2Inner {
     file: LockedFile,
+    sparse_tail_zero: bool,
     version: u32,
     cluster_bits: u32,
     cluster_size: u64,
@@ -325,11 +334,16 @@ impl Qcow2 {
             table
         };
 
+        let meta = file.metadata().context(error::AccessFile { path })?;
+        let sparse_tail_zero = meta.is_file();
+        let file_len = meta.len();
+
         let refcounts = if readonly {
             None
         } else {
             Some(RefcountTable::load(
                 &file,
+                file_len,
                 hdr.refcount_table_offset.to_ne(),
                 hdr.refcount_table_clusters.to_ne(),
                 cluster_bits,
@@ -340,6 +354,7 @@ impl Qcow2 {
         Ok(Self {
             inner: Qcow2Inner {
                 file,
+                sparse_tail_zero,
                 version,
                 cluster_bits,
                 cluster_size,
@@ -582,7 +597,9 @@ impl Qcow2Inner {
         }
 
         // 3. Sub-cluster sparse allocation on a standalone image (no backing file):
-        //    untouched cluster bytes are zeroes.
+        //    untouched cluster bytes are zeroes. For virgin clusters beyond the
+        //    original host EOF on a regular file with DIO-aligned guest buffers,
+        //    write only the guest slice directly (leaving the rest as zero holes).
         if first_cluster == last_cluster
             && self.backing.is_none()
             && self.cluster_size as usize >= self.file.dio_align()
@@ -590,8 +607,15 @@ impl Qcow2Inner {
         {
             let l1_idx = (first_cluster / self.l2_entries) as usize;
             self.ensure_l2_table(refcounts, l1_idx)?;
-            let host_offset = refcounts.alloc_cluster(&self.file)?;
+            let (host_offset, is_virgin) = refcounts.alloc_cluster_checked(&self.file)?;
             let in_cluster = (guest_offset & self.cluster_mask) as usize;
+            if is_virgin && self.sparse_tail_zero && direct_iov_aligned {
+                return Ok(Some(AsyncWritePrep::AllocSubClusterDirect {
+                    guest_cluster: first_cluster,
+                    in_cluster,
+                    host_offset,
+                }));
+            }
             return Ok(Some(AsyncWritePrep::AllocSubCluster {
                 guest_cluster: first_cluster,
                 in_cluster,
@@ -899,6 +923,13 @@ impl Qcow2Inner {
     }
 
     fn flush_metadata(&mut self, refcounts: &mut RefcountTable) -> io::Result<()> {
+        if self.sparse_tail_zero {
+            let target_end = refcounts.max_allocated_end();
+            let cur_len = self.file.metadata()?.len();
+            if cur_len != target_end {
+                self.file.set_len(target_end)?;
+            }
+        }
         refcounts.flush(&self.file)?;
         let file = &self.file;
         self.l2_cache
@@ -1109,20 +1140,56 @@ impl Qcow2Inner {
             }
         }
 
-        if !is_full_cluster {
-            self.populate_cluster_buf_for_rmw(old_l2, guest_cluster)?;
-            cursor.copy_to_slice(
-                bufs,
-                &mut self.cluster_buf[in_cluster..in_cluster + chunk_len],
-            );
+        if is_full_cluster {
+            let new_offset = refcounts.alloc_cluster(&self.file)?;
+            blk::pwritev_all_cursor(&self.file, bufs, cursor, chunk_len, new_offset)?;
+            self.write_l2_entry(
+                refcounts,
+                l2_offset,
+                l2_idx,
+                new_offset | QCOW2_OFLAG_COPIED,
+            )?;
+            return self.release_old_cluster(refcounts, old_l2);
         }
 
-        let new_offset = refcounts.alloc_cluster(&self.file)?;
-        if is_full_cluster {
-            blk::pwritev_all_cursor(&self.file, bufs, cursor, chunk_len, new_offset)?;
-        } else {
-            blk::write_all_at_locked(&self.file, &self.cluster_buf, new_offset)?;
+        let is_plain_zero_or_unalloc = self.backing.is_none()
+            && !old_l2.compressed()
+            && Qcow2StdDesc(old_l2.desc()).cluster_offset() == 0;
+        if is_plain_zero_or_unalloc {
+            let (new_offset, is_virgin) = refcounts.alloc_cluster_checked(&self.file)?;
+            if self.sparse_tail_zero && is_virgin {
+                blk::pwritev_all_cursor(
+                    &self.file,
+                    bufs,
+                    cursor,
+                    chunk_len,
+                    new_offset + in_cluster as u64,
+                )?;
+            } else {
+                self.ensure_cluster_buf();
+                self.cluster_buf.fill(0);
+                cursor.copy_to_slice(
+                    bufs,
+                    &mut self.cluster_buf[in_cluster..in_cluster + chunk_len],
+                );
+                blk::write_all_at_locked(&self.file, &self.cluster_buf, new_offset)?;
+            }
+            self.write_l2_entry(
+                refcounts,
+                l2_offset,
+                l2_idx,
+                new_offset | QCOW2_OFLAG_COPIED,
+            )?;
+            return self.release_old_cluster(refcounts, old_l2);
         }
+
+        self.populate_cluster_buf_for_rmw(old_l2, guest_cluster)?;
+        cursor.copy_to_slice(
+            bufs,
+            &mut self.cluster_buf[in_cluster..in_cluster + chunk_len],
+        );
+        let new_offset = refcounts.alloc_cluster(&self.file)?;
+        blk::write_all_at_locked(&self.file, &self.cluster_buf, new_offset)?;
         self.write_l2_entry(
             refcounts,
             l2_offset,
