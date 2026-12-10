@@ -344,6 +344,7 @@ impl Qcow2 {
             Some(RefcountTable::load(
                 &file,
                 file_len,
+                sparse_tail_zero,
                 hdr.refcount_table_offset.to_ne(),
                 hdr.refcount_table_clusters.to_ne(),
                 cluster_bits,
@@ -928,6 +929,7 @@ impl Qcow2Inner {
             let cur_len = self.file.metadata()?.len();
             if cur_len != target_end {
                 self.file.set_len(target_end)?;
+                refcounts.reset_preallocated_end(target_end);
             }
         }
         refcounts.flush(&self.file)?;

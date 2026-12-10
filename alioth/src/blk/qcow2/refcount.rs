@@ -14,7 +14,11 @@
 
 use std::io::{self, ErrorKind};
 use std::mem::offset_of;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 
+#[cfg(target_os = "linux")]
+use libc::off_t;
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::blk::qcow2::cache::TableCache;
@@ -26,6 +30,66 @@ use crate::blk::{self, AlignedBuf, LockedFile, Result, error};
 use crate::utils::endian::Bu64;
 
 const REFCOUNT_BLOCK_CACHE_CAPACITY: usize = 16;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct Preallocator {
+    end: u64,
+    chunk: u64,
+    supported: bool,
+    alloc_events: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Preallocator {
+    fn new(file_len: u64, cluster_size: u64, supported: bool) -> Self {
+        Self {
+            end: file_len,
+            chunk: (1 << 20).max(cluster_size.saturating_mul(4)),
+            supported,
+            alloc_events: 0,
+        }
+    }
+
+    fn reset(&mut self, len: u64) {
+        self.end = len;
+    }
+
+    fn maybe_preallocate(&mut self, file: &LockedFile, count: u64, end: u64) {
+        self.alloc_events = self.alloc_events.saturating_add(count);
+        if self.supported && self.alloc_events >= 4 && end > self.end {
+            let start = self.end;
+            let needed = end - start;
+            let chunk = needed.max(self.chunk);
+            if let (Ok(off), Ok(len)) = (off_t::try_from(start), off_t::try_from(chunk)) {
+                // Preallocate unwritten extents so concurrent O_DIRECT writes do
+                // not serialize on exclusive inode extending locks.
+                let ret = unsafe { libc::fallocate(file.as_raw_fd(), 0, off, len) };
+                if ret == 0 {
+                    self.end = start.saturating_add(chunk);
+                    self.chunk = self.chunk.saturating_mul(2).min(16 << 20);
+                } else {
+                    self.supported = false;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct Preallocator;
+
+#[cfg(not(target_os = "linux"))]
+impl Preallocator {
+    fn new(_file_len: u64, _cluster_size: u64, _supported: bool) -> Self {
+        Self
+    }
+
+    fn reset(&mut self, _len: u64) {}
+
+    fn maybe_preallocate(&mut self, _file: &LockedFile, _count: u64, _end: u64) {}
+}
 
 #[derive(Debug)]
 pub(super) struct RefcountTable {
@@ -41,12 +105,14 @@ pub(super) struct RefcountTable {
     free_cluster_index: u64,
     virgin_offset: u64,
     max_allocated_end: u64,
+    prealloc: Preallocator,
 }
 
 impl RefcountTable {
     pub(super) fn load(
         file: &LockedFile,
         file_len: u64,
+        sparse_tail_zero: bool,
         table_offset: u64,
         table_clusters: u32,
         cluster_bits: u32,
@@ -117,6 +183,7 @@ impl RefcountTable {
             free_cluster_index: 1,
             virgin_offset: file_len.next_multiple_of(cluster_size),
             max_allocated_end: file_len,
+            prealloc: Preallocator::new(file_len, cluster_size, sparse_tail_zero),
         })
     }
 
@@ -124,7 +191,11 @@ impl RefcountTable {
         self.max_allocated_end
     }
 
-    fn mark_allocated(&mut self, offset: u64, count: u64) -> bool {
+    pub(super) fn reset_preallocated_end(&mut self, len: u64) {
+        self.prealloc.reset(len);
+    }
+
+    fn mark_allocated(&mut self, file: &LockedFile, offset: u64, count: u64) -> bool {
         let is_virgin = offset >= self.virgin_offset;
         let end = offset.saturating_add(count.saturating_mul(self.cluster_size));
         if end > self.virgin_offset {
@@ -133,6 +204,7 @@ impl RefcountTable {
         if end > self.max_allocated_end {
             self.max_allocated_end = end;
         }
+        self.prealloc.maybe_preallocate(file, count, end);
         is_virgin
     }
 
@@ -286,7 +358,7 @@ impl RefcountTable {
                 write_entry(block, free_idx, order, 1);
                 self.cache.mark_dirty(rb_offset);
                 self.free_cluster_index = alloc_c + 1;
-                let is_virgin = self.mark_allocated(alloc_off, 1);
+                let is_virgin = self.mark_allocated(file, alloc_off, 1);
                 return Ok((alloc_off, is_virgin));
             }
 
@@ -344,7 +416,7 @@ impl RefcountTable {
         self.cache.mark_dirty(rb_offset);
         self.free_cluster_index = c + count as u64;
         let alloc_off = c << cluster_bits;
-        self.mark_allocated(alloc_off, count as u64);
+        self.mark_allocated(file, alloc_off, count as u64);
         Ok(Some(alloc_off))
     }
 
@@ -403,8 +475,8 @@ impl RefcountTable {
             self.table_offset + rt_idx as u64 * size_of::<Bu64>() as u64,
         )?;
         self.free_cluster_index = data_cluster + 1;
-        self.mark_allocated(rb_offset, 1);
-        let is_virgin = self.mark_allocated(data_off, 1);
+        self.mark_allocated(file, rb_offset, 1);
+        let is_virgin = self.mark_allocated(file, data_off, 1);
         Ok((data_off, is_virgin))
     }
 
@@ -501,7 +573,7 @@ impl RefcountTable {
         self.table_offset = new_rt_offset;
         self.table_clusters = new_rt_clusters as u32;
         self.free_cluster_index = first_free_cluster + total_new_clusters;
-        self.mark_allocated(new_rt_offset, total_new_clusters);
+        self.mark_allocated(file, new_rt_offset, total_new_clusters);
 
         // Release old refcount table clusters so they are not leaked.
         let old_first = old_rt_offset >> self.cluster_bits;
