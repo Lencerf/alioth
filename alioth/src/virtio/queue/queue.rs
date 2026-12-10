@@ -138,7 +138,28 @@ pub trait VirtQueue: Sized {
     /// Returns the guest memory snapshot the rings are in.
     fn ram(&self) -> &Arc<Ram>;
     fn desc_avail(&self, index: Self::Index) -> bool;
-    fn get_avail<'m>(&self, index: Self::Index, ram: &'m Ram) -> Result<Option<DescChain<'m>>>;
+    fn get_avail_into<'m>(
+        &self,
+        index: Self::Index,
+        ram: &'m Ram,
+        readable: &mut Vec<IoSlice<'m>>,
+        writable: &mut Vec<IoSliceMut<'m>>,
+    ) -> Result<Option<(u16, u16)>>;
+    fn get_avail<'m>(&self, index: Self::Index, ram: &'m Ram) -> Result<Option<DescChain<'m>>> {
+        let mut readable = Vec::new();
+        let mut writable = Vec::new();
+        let Some((id, delta)) = self.get_avail_into(index, ram, &mut readable, &mut writable)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(DescChain {
+            id,
+            delta,
+            readable,
+            writable,
+            ram,
+        }))
+    }
     fn set_used(&self, index: Self::Index, id: u16, len: u32);
     fn enable_notification(&self, enabled: bool);
     fn interrupt_enabled(&self, index: Self::Index, delta: u16) -> bool;

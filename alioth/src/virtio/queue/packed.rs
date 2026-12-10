@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::{IoSlice, IoSliceMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
@@ -20,7 +21,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::consts;
 use crate::mem::mapped::Ram;
-use crate::virtio::queue::{DescChain, DescFlag, QueueReg, RingAddrs, VirtQueue};
+use crate::virtio::queue::{DescFlag, QueueReg, RingAddrs, VirtQueue};
 use crate::virtio::{Result, error};
 
 /// The maximum size of a packed virtqueue (VirtIO spec 1.4, Sec 2.8).
@@ -154,12 +155,17 @@ impl VirtQueue for PackedQueue {
         self.flag_is_avail(DescFlag::from_bits_retain(flag), index.wrap_counter())
     }
 
-    fn get_avail<'m>(&self, index: Self::Index, ram: &'m Ram) -> Result<Option<DescChain<'m>>> {
+    fn get_avail_into<'m>(
+        &self,
+        index: Self::Index,
+        ram: &'m Ram,
+        readable: &mut Vec<IoSlice<'m>>,
+        writable: &mut Vec<IoSliceMut<'m>>,
+    ) -> Result<Option<(u16, u16)>> {
         if !self.desc_avail(index) {
             return Ok(None);
         }
-        let mut readable = Vec::new();
-        let mut writeable = Vec::new();
+        let mut cache = ram.slot_cache();
         let mut delta = 0;
         let mut offset = index.offset();
         let id = loop {
@@ -178,20 +184,33 @@ impl VirtQueue for PackedQueue {
                 if num > self.size as usize {
                     return error::DescChainTooLong { size: self.size }.fail();
                 }
-                for i in 0..num {
-                    let addr = desc.addr + (i * size_of::<Desc>()) as u64;
-                    let desc: Desc = ram.read_t(addr)?;
-                    let flag = DescFlag::from_bits_retain(desc.flag.into_inner());
-                    if flag.contains(DescFlag::WRITE) {
-                        writeable.push((desc.addr, desc.len as u64));
-                    } else {
-                        readable.push((desc.addr, desc.len as u64));
+                let table_bytes = (num * size_of::<Desc>()) as u64;
+                if let Some(table) = cache.get_contiguous_slice(desc.addr, table_bytes) {
+                    for chunk in table.as_chunks::<{ size_of::<Desc>() }>().0 {
+                        let d = Desc::read_from_bytes(chunk).unwrap();
+                        let d_flag = DescFlag::from_bits_retain(d.flag.into_inner());
+                        if d_flag.contains(DescFlag::WRITE) {
+                            cache.push_iov_mut(d.addr, d.len as u64, writable)?;
+                        } else {
+                            cache.push_iov(d.addr, d.len as u64, readable)?;
+                        }
+                    }
+                } else {
+                    for i in 0..num {
+                        let addr = desc.addr + (i * size_of::<Desc>()) as u64;
+                        let d: Desc = ram.read_t(addr)?;
+                        let d_flag = DescFlag::from_bits_retain(d.flag.into_inner());
+                        if d_flag.contains(DescFlag::WRITE) {
+                            cache.push_iov_mut(d.addr, d.len as u64, writable)?;
+                        } else {
+                            cache.push_iov(d.addr, d.len as u64, readable)?;
+                        }
                     }
                 }
             } else if flag.contains(DescFlag::WRITE) {
-                writeable.push((desc.addr, desc.len as u64));
+                cache.push_iov_mut(desc.addr, desc.len as u64, writable)?;
             } else {
-                readable.push((desc.addr, desc.len as u64));
+                cache.push_iov(desc.addr, desc.len as u64, readable)?;
             }
             delta += 1;
             if !flag.contains(DescFlag::NEXT) {
@@ -205,13 +224,7 @@ impl VirtQueue for PackedQueue {
             }
             offset = (offset + 1) % self.size;
         };
-        Ok(Some(DescChain {
-            id,
-            delta,
-            readable: ram.translate_iov(&readable)?,
-            writable: ram.translate_iov_mut(&writeable)?,
-            ram,
-        }))
+        Ok(Some((id, delta)))
     }
 
     fn set_used(&self, index: Self::Index, id: u16, len: u32) {

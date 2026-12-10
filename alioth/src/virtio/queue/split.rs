@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::{IoSlice, IoSliceMut};
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering, fence};
@@ -21,7 +22,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::bitflags;
 use crate::mem::mapped::Ram;
-use crate::virtio::queue::{DescChain, DescFlag, QueueReg, RingAddrs, VirtQueue};
+use crate::virtio::queue::{DescFlag, QueueReg, RingAddrs, VirtQueue};
 use crate::virtio::{Result, error};
 
 #[repr(C, align(16))]
@@ -194,12 +195,16 @@ impl VirtQueue for SplitQueue {
         index < avail_index || index - avail_index >= !(self.size - 1)
     }
 
-    fn get_avail<'m>(&self, index: Self::Index, ram: &'m Ram) -> Result<Option<DescChain<'m>>> {
+    fn get_avail_into<'m>(
+        &self,
+        index: Self::Index,
+        ram: &'m Ram,
+        readable: &mut Vec<IoSlice<'m>>,
+        writable: &mut Vec<IoSliceMut<'m>>,
+    ) -> Result<Option<(u16, u16)>> {
         if !self.desc_avail(index) {
             return Ok(None);
         }
-        let mut readable = Vec::new();
-        let mut writable = Vec::new();
         let wrapped_index = index & (self.size - 1);
         let head_id = unsafe {
             self.avail_ring
@@ -207,12 +212,23 @@ impl VirtQueue for SplitQueue {
                 .read_volatile()
         };
         let mut id = head_id;
+        let mut cache = ram.slot_cache();
+        let mut desc_count = 0usize;
         // After an indirect descriptor, `id` indexes the table it refers to.
-        let mut indirect: Option<Desc> = None;
+        let mut indirect: Option<(Desc, Option<&'m [u8]>)> = None;
         loop {
             let desc = match &indirect {
                 None => self.get_desc(id)?,
-                Some(indirect) => Self::get_indirect_desc(ram, indirect, id)?,
+                Some((ind, Some(table))) => {
+                    let count = ind.len / size_of::<Desc>() as u32;
+                    if (id as u32) < count {
+                        let off = id as usize * size_of::<Desc>();
+                        Desc::read_from_bytes(&table[off..off + size_of::<Desc>()]).unwrap()
+                    } else {
+                        return error::InvalidDescriptor { id }.fail();
+                    }
+                }
+                Some((ind, None)) => Self::get_indirect_desc(ram, ind, id)?,
             };
             let flag = DescFlag::from_bits_retain(desc.flag);
             if flag.contains(DescFlag::INDIRECT) {
@@ -222,35 +238,29 @@ impl VirtQueue for SplitQueue {
                 if flag.contains(DescFlag::NEXT) || indirect.is_some() {
                     return error::UnexpectedIndirectDesc.fail();
                 }
-                indirect = Some(desc);
+                let table = cache.get_contiguous_slice(desc.addr, desc.len as u64);
+                indirect = Some((desc, table));
                 id = 0;
                 continue;
             }
             // A chain cannot be longer than the queue size, counting the
             // descriptors in an indirect table (VirtIO spec 1.4, Sec
             // 2.7.5.3.1). This also catches loops in the chain.
-            if readable.len() + writable.len() >= self.size as usize {
+            if desc_count >= self.size as usize {
                 return error::DescChainTooLong { size: self.size }.fail();
             }
+            desc_count += 1;
             if flag.contains(DescFlag::WRITE) {
-                writable.push((desc.addr, desc.len as u64));
+                cache.push_iov_mut(desc.addr, desc.len as u64, writable)?;
             } else {
-                readable.push((desc.addr, desc.len as u64));
+                cache.push_iov(desc.addr, desc.len as u64, readable)?;
             }
             if !flag.contains(DescFlag::NEXT) {
                 break;
             }
             id = desc.next;
         }
-        let readable = ram.translate_iov(&readable)?;
-        let writable = ram.translate_iov_mut(&writable)?;
-        Ok(Some(DescChain {
-            id: head_id,
-            delta: 1,
-            readable,
-            writable,
-            ram,
-        }))
+        Ok(Some((head_id, 1)))
     }
 
     fn set_used(&self, index: Self::Index, id: u16, len: u32) {
