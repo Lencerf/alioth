@@ -23,6 +23,7 @@ use std::mem::{align_of, size_of};
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::ptr::{NonNull, null_mut};
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -379,22 +380,63 @@ impl Ram {
         Ok(s.as_ptr())
     }
 
-    pub fn translate_iov<'a>(&'a self, iov: &[(u64, u64)]) -> Result<Vec<IoSlice<'a>>> {
-        let mut slices = vec![];
-        for (gpa, len) in iov {
-            for r in self.slice_iter(*gpa, *len) {
+    pub fn push_iov<'a>(&'a self, gpa: u64, len: u64, slices: &mut Vec<IoSlice<'a>>) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let s = self.get_partial_slice(gpa, len)?;
+        let s_len = s.len() as u64;
+        slices.push(IoSlice::new(s));
+        if s_len < len {
+            for r in self.slice_iter(gpa + s_len, len - s_len) {
                 slices.push(IoSlice::new(r?));
             }
+        }
+        Ok(())
+    }
+
+    pub fn push_iov_mut<'a>(
+        &'a self,
+        gpa: u64,
+        len: u64,
+        slices: &mut Vec<IoSliceMut<'a>>,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let s = self.get_partial_slice_mut(gpa, len)?;
+        let s_len = s.len() as u64;
+        slices.push(IoSliceMut::new(s));
+        if s_len < len {
+            for r in self.slice_iter_mut(gpa + s_len, len - s_len) {
+                slices.push(IoSliceMut::new(r?));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_contiguous_slice(&self, gpa: u64, len: u64) -> Option<&[u8]> {
+        let s = self.get_partial_slice(gpa, len).ok()?;
+        (s.len() as u64 == len).then_some(s)
+    }
+
+    #[inline]
+    pub fn slot_cache(&self) -> RamSlotCache<'_> {
+        RamSlotCache::new(self)
+    }
+
+    pub fn translate_iov<'a>(&'a self, iov: &[(u64, u64)]) -> Result<Vec<IoSlice<'a>>> {
+        let mut slices = Vec::with_capacity(iov.len());
+        for &(gpa, len) in iov {
+            self.push_iov(gpa, len, &mut slices)?;
         }
         Ok(slices)
     }
 
     pub fn translate_iov_mut<'a>(&'a self, iov: &[(u64, u64)]) -> Result<Vec<IoSliceMut<'a>>> {
-        let mut slices = vec![];
-        for (gpa, len) in iov {
-            for r in self.slice_iter_mut(*gpa, *len) {
-                slices.push(IoSliceMut::new(r?));
-            }
+        let mut slices = Vec::with_capacity(iov.len());
+        for &(gpa, len) in iov {
+            self.push_iov_mut(gpa, len, &mut slices)?;
         }
         Ok(slices)
     }
@@ -423,6 +465,135 @@ impl Ram {
     /// Returns the generation of the layout, see [`RamBus::generation`].
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+}
+
+/// Single-entry slot cache for translating a burst of descriptors against a
+/// [`Ram`] snapshot without repeating slot lookups.
+pub struct RamSlotCache<'a> {
+    ram: &'a Ram,
+    gpa_start: u64,
+    gpa_end: u64,
+    host_base: *mut u8,
+}
+
+impl<'a> RamSlotCache<'a> {
+    #[inline]
+    fn new(ram: &'a Ram) -> Self {
+        if let Some((start, mem)) = ram.inner.iter().next() {
+            Self {
+                ram,
+                gpa_start: start,
+                gpa_end: start.saturating_add(mem.size()),
+                host_base: mem.addr() as *mut u8,
+            }
+        } else {
+            Self {
+                ram,
+                gpa_start: 0,
+                gpa_end: 0,
+                host_base: null_mut(),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get_contiguous_slice(&mut self, gpa: u64, len: u64) -> Option<&'a [u8]> {
+        if gpa >= self.gpa_start
+            && let Some(end) = gpa.checked_add(len)
+            && end <= self.gpa_end
+        {
+            // SAFETY: `[gpa, end)` lies within `[gpa_start, gpa_end)` of a live
+            // `ArcMemPages` mapping borrowed for `'a`.
+            return Some(unsafe {
+                slice::from_raw_parts(
+                    self.host_base.add((gpa - self.gpa_start) as usize),
+                    len as usize,
+                )
+            });
+        }
+        if let Some((start, mem)) = self.ram.inner.search(gpa) {
+            self.gpa_start = start;
+            self.gpa_end = start.saturating_add(mem.size());
+            self.host_base = mem.addr() as *mut u8;
+        }
+        self.ram.get_contiguous_slice(gpa, len)
+    }
+
+    #[inline]
+    pub fn push_iov(&mut self, gpa: u64, len: u64, slices: &mut Vec<IoSlice<'a>>) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if gpa >= self.gpa_start
+            && let Some(end) = gpa.checked_add(len)
+            && end <= self.gpa_end
+        {
+            // SAFETY: `[gpa, end)` lies within `[gpa_start, gpa_end)` of a live
+            // `ArcMemPages` mapping borrowed for `'a`.
+            let slice = unsafe {
+                slice::from_raw_parts(
+                    self.host_base.add((gpa - self.gpa_start) as usize),
+                    len as usize,
+                )
+            };
+            slices.push(IoSlice::new(slice));
+            return Ok(());
+        }
+        self.push_iov_slow(gpa, len, slices)
+    }
+
+    #[cold]
+    fn push_iov_slow(&mut self, gpa: u64, len: u64, slices: &mut Vec<IoSlice<'a>>) -> Result<()> {
+        if let Some((start, mem)) = self.ram.inner.search(gpa) {
+            self.gpa_start = start;
+            self.gpa_end = start.saturating_add(mem.size());
+            self.host_base = mem.addr() as *mut u8;
+        }
+        self.ram.push_iov(gpa, len, slices)
+    }
+
+    #[inline]
+    pub fn push_iov_mut(
+        &mut self,
+        gpa: u64,
+        len: u64,
+        slices: &mut Vec<IoSliceMut<'a>>,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if gpa >= self.gpa_start
+            && let Some(end) = gpa.checked_add(len)
+            && end <= self.gpa_end
+        {
+            // SAFETY: `[gpa, end)` lies within `[gpa_start, gpa_end)` of a live
+            // writable `ArcMemPages` mapping borrowed for `'a`.
+            let slice = unsafe {
+                slice::from_raw_parts_mut(
+                    self.host_base.add((gpa - self.gpa_start) as usize),
+                    len as usize,
+                )
+            };
+            slices.push(IoSliceMut::new(slice));
+            return Ok(());
+        }
+        self.push_iov_mut_slow(gpa, len, slices)
+    }
+
+    #[cold]
+    fn push_iov_mut_slow(
+        &mut self,
+        gpa: u64,
+        len: u64,
+        slices: &mut Vec<IoSliceMut<'a>>,
+    ) -> Result<()> {
+        if let Some((start, mem)) = self.ram.inner.search(gpa) {
+            self.gpa_start = start;
+            self.gpa_end = start.saturating_add(mem.size());
+            self.host_base = mem.addr() as *mut u8;
+        }
+        self.ram.push_iov_mut(gpa, len, slices)
     }
 }
 
