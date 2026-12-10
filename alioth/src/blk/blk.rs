@@ -28,7 +28,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::slice;
 
 #[cfg(target_os = "macos")]
@@ -285,30 +285,6 @@ pub(crate) fn is_aligned_slice(offset: u64, ptr: *const u8, len: usize, align: u
     }
     let mask = align - 1;
     (offset & mask as u64) == 0 && (ptr as usize & mask) == 0 && (len & mask) == 0
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn is_aligned_iov_ref(offset: u64, bufs: &[IoSlice<'_>], align: usize) -> bool {
-    if align <= 1 {
-        return true;
-    }
-    let mask = align - 1;
-    (offset & mask as u64) == 0
-        && bufs
-            .iter()
-            .all(|s| (s.as_ptr() as usize & mask) == 0 && (s.len() & mask) == 0)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn is_aligned_iov_mut(offset: u64, bufs: &[IoSliceMut<'_>], align: usize) -> bool {
-    if align <= 1 {
-        return true;
-    }
-    let mask = align - 1;
-    (offset & mask as u64) == 0
-        && bufs
-            .iter()
-            .all(|s| (s.as_ptr() as usize & mask) == 0 && (s.len() & mask) == 0)
 }
 
 fn is_aligned_cursor_ref(
@@ -737,6 +713,99 @@ fn pwrite_iov_once(file: &File, iov: &iovec, offset: u64) -> io::Result<usize> {
     } else {
         Ok(ret as usize)
     }
+}
+
+/// Reads `len` bytes from `file` at `offset` directly into a contiguous mutable
+/// buffer `[ptr, ptr + len)`, zero-filling any trailing bytes past EOF.
+///
+/// # Safety
+///
+/// `[ptr, ptr + len)` must be valid writable memory for the duration of the call,
+/// and if `align > 1`, `offset`, `ptr`, and `len` must be `align`-aligned.
+pub(crate) unsafe fn pread_raw_zero_eof(
+    file: &File,
+    ptr: *mut u8,
+    len: usize,
+    offset: u64,
+    align: usize,
+) -> io::Result<()> {
+    let mut filled = 0usize;
+    while filled < len {
+        let cur_offset = offset
+            .checked_add(filled as u64)
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        let off =
+            off_t::try_from(cur_offset).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+        let ret =
+            unsafe { libc::pread(file.as_raw_fd(), ptr.add(filled).cast(), len - filled, off) };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let n = ret as usize;
+        if n == 0 {
+            unsafe { ptr::write_bytes(ptr.add(filled), 0, len - filled) };
+            return Ok(());
+        }
+        filled += n;
+        if filled < len && align > 1 && (n & (align - 1)) != 0 {
+            let end = offset
+                .checked_add(filled as u64)
+                .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+            if end >= file.metadata()?.len() {
+                unsafe { ptr::write_bytes(ptr.add(filled), 0, len - filled) };
+                return Ok(());
+            }
+            return Err(io::Error::from(ErrorKind::InvalidInput));
+        }
+    }
+    Ok(())
+}
+
+/// Writes `len` bytes from a contiguous readable buffer `[ptr, ptr + len)` to
+/// `file` at `offset`.
+///
+/// # Safety
+///
+/// `[ptr, ptr + len)` must be valid readable memory for the duration of the call.
+pub(crate) unsafe fn pwrite_raw_all(
+    file: &File,
+    ptr: *const u8,
+    len: usize,
+    offset: u64,
+) -> io::Result<()> {
+    let mut written = 0usize;
+    while written < len {
+        let cur_offset = offset
+            .checked_add(written as u64)
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        let off =
+            off_t::try_from(cur_offset).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+        let ret = unsafe {
+            libc::pwrite(
+                file.as_raw_fd(),
+                ptr.add(written).cast(),
+                len - written,
+                off,
+            )
+        };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let n = ret as usize;
+        if n == 0 {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        written += n;
+    }
+    Ok(())
 }
 
 fn preadv_once(file: &File, iovs: &[MaybeUninit<iovec>], offset: u64) -> io::Result<usize> {
