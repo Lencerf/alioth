@@ -297,6 +297,10 @@ where
         self.q.desc_avail(self.avail)
     }
 
+    pub fn enable_notification(&self, enabled: bool) {
+        self.q.enable_notification(enabled);
+    }
+
     fn push_used(&mut self, chain: DescChain, len: u32) {
         self.q.set_used(self.used, chain.id, len);
         self.used = self.q.index_add(self.used, chain.delta);
@@ -348,6 +352,27 @@ where
         &mut self,
         q_index: u16,
         irq_sender: &impl IrqSender,
+        op: impl FnMut(&mut DescChain) -> Result<Status>,
+    ) -> Result<()> {
+        self.handle_desc_inner(q_index, irq_sender, false, op)
+    }
+
+    /// Like [`Queue::handle_desc`], but keeps queue notifications disabled on
+    /// exit when the caller is actively polling the ring.
+    pub fn handle_desc_polled(
+        &mut self,
+        q_index: u16,
+        irq_sender: &impl IrqSender,
+        op: impl FnMut(&mut DescChain) -> Result<Status>,
+    ) -> Result<()> {
+        self.handle_desc_inner(q_index, irq_sender, true, op)
+    }
+
+    fn handle_desc_inner(
+        &mut self,
+        q_index: u16,
+        irq_sender: &impl IrqSender,
+        keep_notifications_off: bool,
         mut op: impl FnMut(&mut DescChain) -> Result<Status>,
     ) -> Result<()> {
         let mut done_delta: u16 = 0;
@@ -357,7 +382,9 @@ where
             if !self.q.desc_avail(self.avail) {
                 break;
             }
-            self.q.enable_notification(false);
+            if !keep_notifications_off {
+                self.q.enable_notification(false);
+            }
             loop {
                 let (mut readable, mut writable) = self.pop_bufs();
                 let mut chain =
@@ -390,7 +417,9 @@ where
                                 Err(sync_err) => ret = Err(sync_err),
                             }
                             // Chains completed so far still need the interrupt.
-                            self.q.enable_notification(true);
+                            if !keep_notifications_off {
+                                self.q.enable_notification(true);
+                            }
                             break 'out;
                         }
                     };
@@ -401,7 +430,9 @@ where
                 if self.deferred.contains_key(&chain.id) {
                     ret = error::InvalidDescriptor { id: chain.id }.fail();
                     self.recycle_bufs(chain.readable, chain.writable);
-                    self.q.enable_notification(true);
+                    if !keep_notifications_off {
+                        self.q.enable_notification(true);
+                    }
                     break 'out;
                 }
                 let delta = chain.delta;
@@ -409,7 +440,9 @@ where
                     Err(e) => {
                         ret = Err(e);
                         self.recycle_bufs(chain.readable, chain.writable);
-                        self.q.enable_notification(true);
+                        if !keep_notifications_off {
+                            self.q.enable_notification(true);
+                        }
                         break 'out;
                     }
                     Ok(Status::Break) => {
@@ -430,6 +463,9 @@ where
                     }
                 }
                 self.avail = self.q.index_add(self.avail, delta);
+            }
+            if keep_notifications_off {
+                break;
             }
             self.q.enable_notification(true);
             fence(Ordering::SeqCst);
