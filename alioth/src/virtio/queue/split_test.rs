@@ -466,3 +466,35 @@ fn avail_index_window(#[case] index: u16, #[case] avail: u16, #[case] expected: 
         assert_matches!(q.get_avail(index, &ram), Ok(None));
     }
 }
+
+#[rstest]
+#[case::avail_ring(Ring::Avail, u64::MAX - 2, false)]
+#[case::used_ring(Ring::Used, u64::MAX - 2, false)]
+#[case::used_event(Ring::Avail, u64::MAX - 16, true)]
+#[case::avail_event(Ring::Used, u64::MAX - 16, true)]
+fn ring_gpa_overflow(#[case] ring: Ring, #[case] gpa: u64, #[case] event_idx: bool) {
+    let ram_bus = fixture_ram_bus();
+    let queues = fixture_queues(1);
+    let ram = ram_bus.load();
+    let reg = &queues[0];
+    match ring {
+        Ring::Avail => reg.driver.store(gpa, Ordering::Relaxed),
+        Ring::Used => reg.device.store(gpa, Ordering::Relaxed),
+        Ring::Desc => unreachable!(),
+    }
+    assert_matches!(
+        SplitQueue::new(reg, &ram, event_idx),
+        Err(Error::Memory { source, .. }) if matches!(*source, mem::Error::ExceedsLimit { .. })
+    );
+}
+
+#[test]
+fn indirect_desc_gpa_overflow() {
+    let ram_bus = fixture_ram_bus();
+    let ram = ram_bus.load();
+    let indirect = desc(u64::MAX - 8, 32, DescFlag::INDIRECT, 0);
+    assert_matches!(
+        SplitQueue::get_indirect_desc(&ram, &indirect, 1),
+        Err(Error::Memory { source, .. }) if matches!(*source, mem::Error::ExceedsLimit { .. })
+    );
+}

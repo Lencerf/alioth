@@ -21,7 +21,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::bitflags;
 use crate::mem::mapped::Ram;
-use crate::virtio::queue::{DescChain, DescFlag, QueueReg, RingAddrs, VirtQueue};
+use crate::virtio::queue::{self, DescChain, DescFlag, QueueReg, RingAddrs, VirtQueue};
 use crate::virtio::{Result, error};
 
 #[repr(C, align(16))]
@@ -125,7 +125,7 @@ impl SplitQueue {
     /// Returns descriptor `id` in the table that `indirect` refers to.
     fn get_indirect_desc(ram: &Ram, indirect: &Desc, id: u16) -> Result<Desc> {
         if (id as u32) < indirect.len / size_of::<Desc>() as u32 {
-            let addr = indirect.addr + id as u64 * size_of::<Desc>() as u64;
+            let addr = queue::checked_gpa(indirect.addr, id as u64 * size_of::<Desc>() as u64)?;
             Ok(ram.read_t(addr)?)
         } else {
             error::InvalidDescriptor { id }.fail()
@@ -157,19 +157,19 @@ impl VirtQueue for SplitQueue {
         }
         let used = addrs.device;
         let avail = addrs.driver;
+        let avail_ring_gpa = queue::checked_gpa(avail, size_of::<AvailHeader>() as u64)?;
+        let used_ring_gpa = queue::checked_gpa(used, size_of::<UsedHeader>() as u64)?;
         let mut avail_event = None;
         let mut used_event = None;
         if event_idx {
             let avail_event_gpa =
-                used + size_of::<UsedHeader>() as u64 + size * size_of::<UsedElem>() as u64;
+                queue::checked_gpa(used_ring_gpa, size * size_of::<UsedElem>() as u64)?;
             avail_event = Some(ram.get_ptr(avail_event_gpa)?);
             let used_event_gpa =
-                avail + size_of::<AvailHeader>() as u64 + size * size_of::<u16>() as u64;
+                queue::checked_gpa(avail_ring_gpa, size * size_of::<u16>() as u64)?;
             used_event = Some(ram.get_ptr(used_event_gpa)?);
         }
         let used_hdr = ram.get_ptr::<UsedHeader>(used)?;
-        let avail_ring_gpa = avail + size_of::<AvailHeader>() as u64;
-        let used_ring_gpa = used + size_of::<UsedHeader>() as u64;
         // The queue accesses entries up to the queue size through the ring
         // pointers, so the whole rings must be in guest memory.
         Ok(SplitQueue {

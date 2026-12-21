@@ -20,7 +20,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::consts;
 use crate::mem::mapped::Ram;
-use crate::virtio::queue::{DescChain, DescFlag, QueueReg, RingAddrs, VirtQueue};
+use crate::virtio::queue::{self, DescChain, DescFlag, QueueReg, RingAddrs, VirtQueue};
 use crate::virtio::{Result, error};
 
 /// The maximum size of a packed virtqueue (VirtIO spec 1.4, Sec 2.8).
@@ -179,7 +179,7 @@ impl VirtQueue for PackedQueue {
                     return error::DescChainTooLong { size: self.size }.fail();
                 }
                 for i in 0..num {
-                    let addr = desc.addr + (i * size_of::<Desc>()) as u64;
+                    let addr = queue::checked_gpa(desc.addr, (i * size_of::<Desc>()) as u64)?;
                     let desc: Desc = ram.read_t(addr)?;
                     let flag = DescFlag::from_bits_retain(desc.flag.into_inner());
                     if flag.contains(DescFlag::WRITE) {

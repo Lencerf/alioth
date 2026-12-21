@@ -21,11 +21,18 @@ use std::io::{ErrorKind, IoSlice, IoSliceMut, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, fence};
 
-use crate::bitflags;
 use crate::mem::mapped::{Ram, RamBus};
 use crate::virtio::{IrqSender, Result, error};
+use crate::{bitflags, mem};
 
 pub const QUEUE_SIZE_MAX: u16 = 256;
+
+pub(super) fn checked_gpa(addr: u64, offset: u64) -> Result<u64> {
+    match addr.checked_add(offset) {
+        Some(gpa) => Ok(gpa),
+        None => Err(mem::error::ExceedsLimit { addr, size: offset }.build())?,
+    }
+}
 
 bitflags! {
     pub struct DescFlag(u16) {
